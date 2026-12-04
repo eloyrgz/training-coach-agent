@@ -44,6 +44,29 @@ def query_activities(
 
 
 @tool
+def query_wellness(
+    start_date: str,
+    end_date: str,
+    metrics: Optional[list[str]] = None,
+    group_by: str = "day",
+) -> dict:
+    """Query daily_wellness directly from Supabase, without LLM interpretation.
+    start_date/end_date: inclusive YYYY-MM-DD dates. metrics: optional non-empty
+    list of weight_kg, steps, resting_hr, sleep_seconds, sleep_score, avg_sleep_hr
+    (default: all). group_by: day (default), week (Monday start), or month.
+    Returns original daily records, units, overall summary and grouped statistics:
+    avg, min, max and days_with_data per metric, excluding nulls but retaining zeros.
+    Empty metrics have null statistics and zero days; periods without rows are omitted.
+    Weeks/months include only records within the requested range.
+    Cross-reference training tools for load/recovery questions; no causality is inferred.
+    """
+    try:
+        return memory.query_wellness(start_date, end_date, metrics, group_by)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
 def search_training_logs(query: str) -> list:
     """Semantic search over workout notes and injury logs. Use for subjective info: pain, feelings, injuries."""
     return memory.get_injury_context(query, threshold=0.2, limit=5)
@@ -447,6 +470,7 @@ def get_medical_background() -> list:
 ALL_TOOLS = [
     get_latest_metrics,
     query_activities,
+    query_wellness,
     search_training_logs,
     get_personal_bests,
     get_volume_summary,

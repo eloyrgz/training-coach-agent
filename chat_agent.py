@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import warnings
 import time
 from datetime import date, timedelta
@@ -17,6 +18,7 @@ ALL_TOOLS = ALL_TOOLS + PLAN_TOOLS + NTC_TOOLS
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 load_dotenv(override=True)
+logger = logging.getLogger("uvicorn.error.training_coach.agent")
 
 def _build_system_prompt() -> str:
     today = date.today()
@@ -134,18 +136,49 @@ llm = ChatOpenAI(
 ).bind_tools(ALL_TOOLS)
 
 
-def call_llm_with_retry(messages: list, max_retries: int = 4, model=None) -> AIMessage:
+def call_llm_with_retry(
+    messages: list,
+    max_retries: int = 4,
+    model=None,
+    request_id: str | None = None,
+    step: int | None = None,
+) -> AIMessage:
     wait = 5
     target_model = model or llm
     for attempt in range(max_retries):
+        started_at = time.perf_counter()
         try:
-            return target_model.invoke(messages)
+            response = target_model.invoke(messages)
         except RateLimitError:
+            logger.info(
+                "training_coach_stage_latency request_id=%r stage=llm_invoke step=%s attempt=%d outcome=rate_limit latency_ms=%.3f",
+                request_id,
+                step,
+                attempt + 1,
+                (time.perf_counter() - started_at) * 1000,
+            )
             if attempt == max_retries - 1:
                 raise
             print(f"\n⏳ Rate limit alcanzado. Reintentando en {wait}s...")
+            backoff_started_at = time.perf_counter()
             time.sleep(wait)
+            logger.info(
+                "training_coach_stage_latency request_id=%r stage=llm_rate_limit_backoff step=%s attempt=%d latency_ms=%.3f",
+                request_id,
+                step,
+                attempt + 1,
+                (time.perf_counter() - backoff_started_at) * 1000,
+            )
             wait = min(wait * 2, 60)
+        else:
+            logger.info(
+                "training_coach_stage_latency request_id=%r stage=llm_invoke step=%s attempt=%d outcome=success latency_ms=%.3f",
+                request_id,
+                step,
+                attempt + 1,
+                (time.perf_counter() - started_at) * 1000,
+            )
+            return response
 
 
 class WeeklyRecapFinding(BaseModel):
@@ -200,22 +233,37 @@ def run_weekly_recap_agent(week_start: str, week_end: str, recap_data: dict) -> 
     return narrative.model_dump()
 
 
-def run_agent(conversation_messages: list, max_tool_calls: int = 6) -> str:
+def run_agent(
+    conversation_messages: list,
+    max_tool_calls: int = 6,
+    request_id: str | None = None,
+) -> str:
     messages = [SystemMessage(content=_build_system_prompt())] + conversation_messages
 
     for step in range(max_tool_calls + 1):
-        response = call_llm_with_retry(messages)
+        response = call_llm_with_retry(messages, request_id=request_id, step=step + 1)
 
         if not response.tool_calls:
             return response.content or "_(sin respuesta)_"
 
         messages.append(response)
-        for tool_call in response.tool_calls:
+        for call_index, tool_call in enumerate(response.tool_calls, start=1):
             tool = TOOLS_BY_NAME.get(tool_call["name"])
+            started_at = time.perf_counter()
             if tool is None:
                 result = f"Error: unknown tool '{tool_call['name']}'"
             else:
-                result = tool.invoke(tool_call["args"])
+                try:
+                    result = tool.invoke(tool_call["args"])
+                finally:
+                    logger.info(
+                        "training_coach_stage_latency request_id=%r stage=tool_invoke tool=%s step=%d call=%d latency_ms=%.3f",
+                        request_id,
+                        tool_call["name"],
+                        step + 1,
+                        call_index,
+                        (time.perf_counter() - started_at) * 1000,
+                    )
             messages.append(ToolMessage(
                 content=json.dumps(result, default=str),
                 tool_call_id=tool_call["id"],
@@ -223,7 +271,7 @@ def run_agent(conversation_messages: list, max_tool_calls: int = 6) -> str:
 
     # Exceeded max tool calls — ask LLM to answer with what it has
     messages.append(HumanMessage(content="Por favor responde con la información que ya tienes disponible."))
-    response = call_llm_with_retry(messages)
+    response = call_llm_with_retry(messages, request_id=request_id, step=max_tool_calls + 2)
     return response.content or "_(sin respuesta)_"
 
 

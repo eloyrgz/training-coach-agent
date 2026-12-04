@@ -139,6 +139,24 @@ PLAN_GEN_SCHEMA=plan_gen
 INTERVALS_WORKOUT_FOLDER_ID=897374
 ```
 
+### Query Wellness Data
+
+`query_wellness` in `coach_tools.py` queries Supabase's `daily_wellness`
+without LLM calls or interpretation. Required dates `start_date` and `end_date`
+use `YYYY-MM-DD` and are inclusive. Optional `metrics` selects a non-empty
+list from `weight_kg`, `steps`, `resting_hr`, `sleep_seconds`, `sleep_score`,
+and `avg_sleep_hr` (all by default). `group_by` is `day` (default), `week`
+(Monday start), or `month`.
+
+The result includes original daily `records`, metric `units`, an overall
+`summary`, and `groups` keyed by `period_start`. Each metric has `avg`, `min`,
+`max`, and `days_with_data`; nulls are excluded and zeros are counted.
+Empty metrics have null statistics and zero days. Periods without records
+are omitted, and partial weeks/months include only the requested dates.
+Invalid inputs return an error; database failures propagate rather than
+appearing as empty data. The calling model can combine this data with
+training tools for recovery comparisons.
+
 ### Schedule a Running Library Workout
 
 Ask the coach, for example: "Find a foundation run under 45 minutes" or

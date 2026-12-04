@@ -10,6 +10,7 @@ import base64
 import os
 import html
 import re
+import time
 from datetime import date, datetime, timedelta
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,7 +33,7 @@ from sync_pipeline import build_pipeline_from_env
 from weekly_recap_email import INLINE_ICON_CONTENT_IDS, build_weekly_recap_email, summarize_activities
 
 load_dotenv(override=True)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error.training_coach")
 
 # Optional: restrict access via a shared secret in the Authorization header.
 API_KEY = os.getenv("COACH_API_KEY", "")
@@ -280,7 +281,11 @@ a {{ display: block; margin: 1rem 0; padding: 1rem; border-radius: .6rem; backgr
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest, authorization: str | None = Header(default=None)):
+def chat(
+    req: ChatRequest,
+    authorization: str | None = Header(default=None),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
     """Send a message to the training coach and get a reply."""
     _check_auth(authorization)
 
@@ -297,7 +302,15 @@ def chat(req: ChatRequest, authorization: str | None = Header(default=None)):
     agent_messages = ([SystemMessage(content=req.context)] if req.context else []) + history
 
     try:
-        reply = run_agent(agent_messages)
+        started_at = time.perf_counter()
+        try:
+            reply = run_agent(agent_messages, request_id=request_id)
+        finally:
+            logger.info(
+                "training_coach_stage_latency request_id=%r stage=agent_total latency_ms=%.3f",
+                request_id,
+                (time.perf_counter() - started_at) * 1000,
+            )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent error: {e}")
 

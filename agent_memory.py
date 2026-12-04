@@ -1,6 +1,17 @@
 from datetime import date, timedelta
+from decimal import Decimal
 
 from pgvector_agent_memory import PgVectorMemory
+
+WELLNESS_METRICS = {
+    "weight_kg": "kg",
+    "steps": "steps",
+    "resting_hr": "bpm",
+    "sleep_seconds": "seconds",
+    "sleep_score": "score",
+    "avg_sleep_hr": "bpm",
+}
+
 
 class SupabaseAgentMemory(PgVectorMemory):
     def __init__(self):
@@ -448,6 +459,13 @@ class SupabaseAgentMemory(PgVectorMemory):
 
     def get_daily_wellness(self, start_date: date, end_date: date) -> dict[str, dict]:
         """Return available daily wellness values keyed by their local date."""
+        try:
+            return self._fetch_daily_wellness(start_date, end_date)
+        except Exception as error:
+            print(f"⚠️ Error fetching daily wellness: {error}")
+            return {}
+
+    def _fetch_daily_wellness(self, start_date: date, end_date: date) -> dict[str, dict]:
         query = """
         SELECT
             wellness_date::text AS wellness_date, weight_kg, steps, resting_hr,
@@ -456,16 +474,82 @@ class SupabaseAgentMemory(PgVectorMemory):
         WHERE wellness_date BETWEEN %s AND %s
         ORDER BY wellness_date;
         """
+        with self._cursor() as cursor:
+            cursor.execute(query, (start_date, end_date))
+            return {
+                row["wellness_date"]: dict(row)
+                for row in cursor.fetchall()
+            }
+
+    def query_wellness(
+        self,
+        start_date: str,
+        end_date: str,
+        metrics: list[str] | None = None,
+        group_by: str = "day",
+    ) -> dict:
+        """Return raw wellness records and null-aware statistics without inference."""
         try:
-            with self._cursor() as cursor:
-                cursor.execute(query, (start_date, end_date))
-                return {
-                    row["wellness_date"]: dict(row)
-                    for row in cursor.fetchall()
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        except ValueError:
+            raise ValueError("start_date and end_date must be valid YYYY-MM-DD dates.") from None
+        if start.isoformat() != start_date or end.isoformat() != end_date:
+            raise ValueError("start_date and end_date must use YYYY-MM-DD format.")
+        if start > end:
+            raise ValueError("start_date must be on or before end_date.")
+        if group_by not in ("day", "week", "month"):
+            raise ValueError("group_by must be day, week or month.")
+        selected = list(WELLNESS_METRICS) if metrics is None else list(dict.fromkeys(metrics))
+        if not selected or any(metric not in WELLNESS_METRICS for metric in selected):
+            raise ValueError(f"metrics must be a non-empty list from: {', '.join(WELLNESS_METRICS)}.")
+
+        rows = self._fetch_daily_wellness(start, end)
+        records = [
+            {
+                "wellness_date": day,
+                **{
+                    metric: float(row[metric]) if isinstance(row[metric], Decimal) else row[metric]
+                    for metric in selected
+                },
+            }
+            for day, row in sorted(rows.items())
+        ]
+
+        def summarize(items: list[dict]) -> dict:
+            summary = {}
+            for metric in selected:
+                values = [row[metric] for row in items if row[metric] is not None]
+                summary[metric] = {
+                    "avg": sum(values) / len(values) if values else None,
+                    "min": min(values) if values else None,
+                    "max": max(values) if values else None,
+                    "days_with_data": len(values),
                 }
-        except Exception as error:
-            print(f"⚠️ Error fetching daily wellness: {error}")
-            return {}
+            return summary
+
+        grouped: dict[date, list[dict]] = {}
+        for record in records:
+            day = date.fromisoformat(record["wellness_date"])
+            if group_by == "week":
+                period = day - timedelta(days=day.weekday())
+            elif group_by == "month":
+                period = day.replace(day=1)
+            else:
+                period = day
+            grouped.setdefault(period, []).append(record)
+
+        return {
+            "start_date": start_date,
+            "end_date": end_date,
+            "group_by": group_by,
+            "units": {metric: WELLNESS_METRICS[metric] for metric in selected},
+            "records": records,
+            "summary": summarize(records),
+            "groups": [
+                {"period_start": period.isoformat(), "metrics": summarize(items)}
+                for period, items in grouped.items()
+            ],
+        }
 
     def get_personal_bests(self, activity_type: str | None = None):
         """Returns personal bests and lifetime stats, optionally filtered by sport type"""
