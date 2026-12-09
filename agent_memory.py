@@ -1,7 +1,12 @@
+import os
+import re
+import sys
 from datetime import date, timedelta
 from decimal import Decimal
+from threading import Lock
 
-from pgvector_agent_memory import PgVectorMemory
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 WELLNESS_METRICS = {
     "weight_kg": "kg",
@@ -12,11 +17,86 @@ WELLNESS_METRICS = {
     "avg_sleep_hr": "bpm",
 }
 
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-class SupabaseAgentMemory(PgVectorMemory):
+
+class SupabaseAgentMemory:
     def __init__(self):
         print("Initializing Agent Memory connected to Supabase Production...")
-        super().__init__(db_uri_env_vars=("SUPABASE_POOLER_DB_URI", "SUPABASE_DB_URI"))
+        self._db_uri = next(
+            (
+                os.getenv(name)
+                for name in ("SUPABASE_POOLER_DB_URI", "SUPABASE_DB_URI")
+                if os.getenv(name)
+            ),
+            None,
+        )
+        if not self._db_uri:
+            print("❌ Error: No database URI found (checked: SUPABASE_POOLER_DB_URI, SUPABASE_DB_URI).")
+            sys.exit(1)
+        self.conn = self._new_connection()
+        self.encoder = None
+        self._encoder_lock = Lock()
+
+    def _new_connection(self):
+        connection = psycopg2.connect(self._db_uri)
+        connection.autocommit = True
+        connection.cursor_factory = RealDictCursor
+        return connection
+
+    def _cursor(self):
+        try:
+            self.conn.cursor().execute("SELECT 1")
+        except Exception:
+            print("⚠️ DB connection lost — reconnecting...")
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = self._new_connection()
+        return self.conn.cursor()
+
+    def encode(self, text: str) -> list[float]:
+        if self.encoder is None:
+            with self._encoder_lock:
+                if self.encoder is None:
+                    from sentence_transformers import SentenceTransformer
+
+                    self.encoder = SentenceTransformer("all-MiniLM-L6-v2")
+        return self.encoder.encode(text).tolist()
+
+    def semantic_search(
+        self,
+        table: str,
+        embedding_column: str,
+        text_query: str,
+        select_columns: str,
+        threshold: float = 0.3,
+        limit: int = 3,
+        extra_where: str | None = None,
+    ) -> list[dict]:
+        for identifier in (table, embedding_column):
+            if not _SAFE_IDENTIFIER.match(identifier):
+                raise ValueError(f"Unsafe SQL identifier: {identifier!r}")
+
+        query_vector = self.encode(text_query)
+        where_extra = f" AND {extra_where}" if extra_where else ""
+        query = f"""
+        SELECT
+            {select_columns},
+            (1 - ({embedding_column} <=> %s::vector)) as similarity
+        FROM {table}
+        WHERE (1 - ({embedding_column} <=> %s::vector)) >= %s{where_extra}
+        ORDER BY similarity DESC
+        LIMIT %s;
+        """
+        try:
+            with self._cursor() as cur:
+                cur.execute(query, (str(query_vector), str(query_vector), threshold, limit))
+                return [dict(row) for row in cur.fetchall()]
+        except Exception as error:
+            print(f"⚠️ Error during vector search on Supabase: {error}")
+            return []
 
     def get_injury_context(self, user_query: str, threshold: float = 0.3, limit: int = 3):
         """Semantic search over injury_logs using pgvector cosine similarity."""
@@ -794,10 +874,10 @@ class SupabaseAgentMemory(PgVectorMemory):
             self.conn.rollback()
             return False
 
-    def add_training_note(self, note: str, note_date: str):
-        """Inserts a new subjective training note into injury_logs and computes its embedding"""
+    def add_training_note(self, note: str, note_date: str, *, generate_embedding: bool = True):
+        """Insert a subjective training note, optionally computing its embedding."""
         try:
-            vector = self.encode(note)
+            vector = str(self.encode(note)) if generate_embedding else None
             with self._cursor() as cur:
                 cur.execute(
                     """
@@ -805,7 +885,7 @@ class SupabaseAgentMemory(PgVectorMemory):
                     VALUES (%s, 'chat_note', %s, %s::vector)
                     RETURNING id;
                     """,
-                    (note_date, note, str(vector)),
+                    (note_date, note, vector),
                 )
                 new_id = cur.fetchone()["id"]
                 self.conn.commit()

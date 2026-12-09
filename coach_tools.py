@@ -125,12 +125,23 @@ def add_training_note(note: str, note_date: Optional[str] = None) -> dict:
     Use for: 'sentí dolor en la rodilla', 'me sentí muy bien', 'tuve molestias', 'añade una nota'.
     note_date: YYYY-MM-DD (defaults to today).
     """
+    return _add_training_note(note, note_date, generate_embedding=True)
+
+
+@tool("add_training_note")
+def add_training_note_without_embedding(note: str, note_date: Optional[str] = None) -> dict:
+    """Save a subjective training note and post it as an Intervals.icu activity comment when available.
+    The note is saved without an embedding and will not be searchable semantically until one is generated.
+    note_date: YYYY-MM-DD (defaults to today).
+    """
+    return _add_training_note(note, note_date, generate_embedding=False)
+
+
+def _add_training_note(note: str, note_date: Optional[str], *, generate_embedding: bool) -> dict:
     target_date = note_date or date.today().isoformat()
 
-    # 1. Save locally with embedding for semantic search
-    local_result = memory.add_training_note(note, target_date)
+    local_result = memory.add_training_note(note, target_date, generate_embedding=generate_embedding)
 
-    # 2. Also post as a comment on the Intervals.icu activity (if one exists that day)
     icu_result = {"intervals_icu_comment": False}
     client = IntervalsClient.from_env()
 
