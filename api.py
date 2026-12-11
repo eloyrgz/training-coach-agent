@@ -52,6 +52,22 @@ def _notification_chat_id() -> int | None:
     return chat_id if chat_id > 0 else None
 
 
+def _activity_email_config() -> dict[str, str] | None:
+    config = {
+        "api_key": os.getenv("RESEND_API_KEY", "").strip(),
+        "sender": os.getenv("WEEKLY_RECAP_EMAIL_FROM", "").strip(),
+        "recipient": os.getenv("WEEKLY_RECAP_EMAIL_TO", "").strip(),
+    }
+    configured = [bool(value) for value in config.values()]
+    if any(configured) and not all(configured):
+        logger.warning(
+            "Activity email notifications disabled; RESEND_API_KEY, "
+            "WEEKLY_RECAP_EMAIL_FROM, and WEEKLY_RECAP_EMAIL_TO are all required"
+        )
+        return None
+    return config if all(configured) else None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     stop_event = asyncio.Event()
@@ -60,17 +76,21 @@ async def lifespan(app: FastAPI):
     notification_memory = None
     chat_id = _notification_chat_id()
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    telegram_enabled = bool(bot_token and chat_id)
+    email_config = _activity_email_config()
 
-    if bot_token and chat_id:
+    if telegram_enabled or email_config:
         try:
             notification_memory = SupabaseAgentMemory()
-            notification_bot = Bot(bot_token)
-            await notification_bot.initialize()
+            if telegram_enabled:
+                notification_bot = Bot(bot_token)
+                await notification_bot.initialize()
             worker = ActivityNotificationWorker(
                 notification_memory,
                 notification_bot,
                 chat_id,
                 sync_missing_activity=lambda: _run_sync(2),
+                email_config=email_config,
             )
             notification_task = asyncio.create_task(worker.run(stop_event))
         except Exception:
