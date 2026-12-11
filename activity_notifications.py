@@ -1,10 +1,13 @@
 import asyncio
+import hashlib
 import logging
 
+import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 logger = logging.getLogger(__name__)
+ACTIVITY_EMAIL_SUBJECT = "TRAINING_COACH_NEW_ACTIVITY"
 
 
 def build_rpe_keyboard(activity_id: str) -> InlineKeyboardMarkup:
@@ -69,12 +72,61 @@ def format_activity_summary(activity: dict) -> str:
     return "\n".join(lines)
 
 
+async def send_activity_email(
+    api_key: str,
+    sender: str,
+    recipient: str,
+    activity_id: str,
+    summary: str,
+) -> None:
+    email_text = (
+        "Evento: NEW_ACTIVITY\n"
+        "Origen: Training Coach\n"
+        f"Activity ID: {activity_id}\n"
+        "Estado: synced\n\n"
+        f"{summary}"
+    )
+    idempotency_key = hashlib.sha256(activity_id.encode("utf-8")).hexdigest()
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Idempotency-Key": f"training-coach-activity-{idempotency_key}",
+            },
+            json={
+                "from": sender,
+                "to": [recipient],
+                "subject": ACTIVITY_EMAIL_SUBJECT,
+                "text": email_text,
+            },
+        )
+    if response.is_error:
+        raise RuntimeError(f"Resend returned HTTP {response.status_code}")
+    message_id = response.json().get("id")
+    if not isinstance(message_id, str) or not message_id:
+        raise RuntimeError("Resend response did not contain an email ID")
+
+
 class ActivityNotificationWorker:
-    def __init__(self, memory, bot, chat_id: int, sync_missing_activity=None):
+    def __init__(
+        self,
+        memory,
+        bot=None,
+        chat_id: int | None = None,
+        sync_missing_activity=None,
+        email_config: dict[str, str] | None = None,
+        sync_activity=None,
+    ):
+        if not email_config and (bot is None or chat_id is None):
+            raise ValueError("At least one activity notification channel is required")
         self.memory = memory
         self.bot = bot
         self.chat_id = chat_id
         self.sync_missing_activity = sync_missing_activity
+        self.email_config = email_config
+        self.sync_activity = sync_activity
 
     async def discover_recent_activities(self) -> None:
         try:
@@ -95,6 +147,8 @@ class ActivityNotificationWorker:
 
         activity_id = event["activity_id"]
         try:
+            if self.sync_activity:
+                await asyncio.to_thread(self.sync_activity, activity_id)
             activity = await asyncio.to_thread(self.memory.get_activity_by_id, activity_id)
             if not activity and self.sync_missing_activity:
                 await asyncio.to_thread(self.sync_missing_activity)
@@ -102,7 +156,8 @@ class ActivityNotificationWorker:
             if not activity:
                 raise RuntimeError(f"Activity {activity_id} is not available in training_metrics")
 
-            if (activity.get("moving_time_seconds") or 0) < 300:
+            is_short = (activity.get("moving_time_seconds") or 0) < 300
+            if is_short:
                 if not await asyncio.to_thread(
                     self.memory.complete_activity_event, activity_id, "done"
                 ):
@@ -110,21 +165,31 @@ class ActivityNotificationWorker:
                 return True
 
             summary = format_activity_summary(activity)
-            message = await self.bot.send_message(
-                chat_id=self.chat_id,
-                text=summary,
-                reply_markup=build_activity_keyboard(activity_id),
-            )
+            if self.email_config:
+                await send_activity_email(
+                    **self.email_config,
+                    activity_id=activity_id,
+                    summary=summary,
+                )
+
+            message = None
+            if self.bot is not None and self.chat_id is not None:
+                message = await self.bot.send_message(
+                    chat_id=self.chat_id,
+                    text=summary,
+                    reply_markup=build_activity_keyboard(activity_id),
+                )
+            status = "awaiting_feedback" if message is not None else "done"
             delivered = await asyncio.to_thread(
                 self.memory.complete_activity_event,
                 activity_id,
-                "awaiting_feedback",
+                status,
                 summary,
-                self.chat_id,
-                message.message_id,
+                self.chat_id if message is not None else None,
+                message.message_id if message is not None else None,
             )
             if not delivered:
-                raise RuntimeError("Telegram sent the message but delivery state was not persisted")
+                raise RuntimeError("Activity notification was sent but delivery state was not persisted")
             return True
         except Exception as error:
             attempts = event.get("attempts", 1)

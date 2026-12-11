@@ -115,7 +115,7 @@ COACH_API_KEY=your_long_random_secret
 # Secret shown/configured for the Intervals.icu app webhook (not a locally generated value)
 INTERVALS_WEBHOOK_SECRET=your_intervals_app_webhook_secret
 
-# --- WEEKLY RECAP EMAIL CONFIG ---
+# --- WEEKLY RECAP AND ACTIVITY EMAIL CONFIG ---
 RESEND_API_KEY=re_your_resend_api_key
 WEEKLY_RECAP_EMAIL_FROM=Training Coach <training@example.com>
 WEEKLY_RECAP_EMAIL_TO=you@example.com
@@ -138,6 +138,14 @@ PLAN_GEN_SCHEMA=plan_gen
 # Intervals.icu library folder: used for imports and required for individual running workouts
 INTERVALS_WORKOUT_FOLDER_ID=897374
 ```
+
+When the Resend settings are configured, each qualifying new activity is also
+emailed with the subject `TRAINING_COACH_NEW_ACTIVITY`. Set the recipient to
+the inbox monitored by the ChatGPT task. The message includes the activity ID
+and its deterministic summary; Telegram feedback notifications remain available
+independently. Activities already processed before email was configured are not
+sent retroactively. Activities shorter than five minutes do not generate
+notifications.
 
 ### Query Wellness Data
 

@@ -128,7 +128,7 @@ assume a fixed UTC offset across daylight-saving changes.
 3. It inserts eligible activity IDs using `ON CONFLICT DO NOTHING` and commits before returning 200. A repeated ID is acknowledged as a duplicate.
 4. The worker claims rows with `FOR UPDATE SKIP LOCKED`, preventing concurrent claims. Rows left in `processing` for five minutes can be reclaimed after a crash.
 5. The worker reads activity metrics, sends a deterministic Telegram summary, and stores the message ID. It does not call an LLM for the automatic summary.
-6. Workouts shorter than five minutes are marked done without a message.
+6. Workouts shorter than five minutes are marked done without a notification.
 7. Delivery uses at-least-once semantics: if Telegram accepts a message but the database completion write fails, a retry can send a duplicate.
 
 Failures retry with exponential delay capped at one hour, up to eight claims. After the final attempt the event is `failed` and needs operator review; inspect `last_error` before manually requeueing.

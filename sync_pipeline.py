@@ -4,7 +4,6 @@ import socket
 import psycopg2
 from datetime import date, datetime, timedelta
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
 from urllib.parse import urlparse
 
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
@@ -13,13 +12,17 @@ from intervals_icu_client import IntervalsClient, IntervalsAPIError
 load_dotenv(override=True)
 
 class TrainingDataPipeline:
-    def __init__(self, athlete_id: str, icu_api_key: str, db_uri: str, fallback_db_uri: str | None = None):
+    def __init__(self, athlete_id: str, icu_api_key: str, db_uri: str, fallback_db_uri: str | None = None, generate_embeddings: bool = True):
         self.athlete_id = athlete_id
         self.icu_client = IntervalsClient(athlete_id=athlete_id, api_key=icu_api_key)
         self.db_conn = self._connect_with_fallback(db_uri, fallback_db_uri)
         
-        print("Loading local embedding model (all-MiniLM-L6-v2)...")
-        self.encoder = SentenceTransformer('all-MiniLM-L6-v2')
+        self.encoder = None
+        if generate_embeddings:
+            from sentence_transformers import SentenceTransformer
+
+            print("Loading local embedding model (all-MiniLM-L6-v2)...")
+            self.encoder = SentenceTransformer('all-MiniLM-L6-v2')
 
     def _connect_with_fallback(self, primary_uri: str, fallback_uri: str | None):
         try:
@@ -81,7 +84,23 @@ class TrainingDataPipeline:
             oldest=start_date.isoformat(),
             newest=end_date.isoformat(),
         )
-        
+        self._store_activities(activities)
+        if self.encoder is not None:
+            print("Metrics synced successfully. Processing vector embeddings...")
+            self._generate_pending_embeddings()
+        self.sync_daily_wellness(start_date, end_date)
+
+    def sync_activity(self, activity_id: str):
+        activity = self.icu_client.get_activity(activity_id)
+        if str(activity.get("id")) != activity_id:
+            raise ValueError(f"Intervals.icu returned an unexpected activity for {activity_id}")
+        activity_date = date.fromisoformat(str(activity["start_date_local"])[:10])
+        self._store_activities([activity])
+        if self.encoder is not None:
+            self._generate_pending_embeddings()
+        self.sync_daily_wellness(activity_date, activity_date)
+
+    def _store_activities(self, activities):
         with self.db_conn.cursor() as cur:
             for act in activities:
                 activity_id = str(act.get('id'))
@@ -131,10 +150,6 @@ class TrainingDataPipeline:
             
             self.db_conn.commit()
         
-        print("Metrics synced successfully. Processing vector embeddings...")
-        self._generate_pending_embeddings()
-        self.sync_daily_wellness(start_date, end_date)
-
     def sync_daily_wellness(self, start_date: date, end_date: date) -> int:
         """Upsert daily weight, steps, and resting HR from Intervals.icu."""
         records = self.icu_client._get(
@@ -209,21 +224,22 @@ class TrainingDataPipeline:
         self.db_conn.close()
 
 
-def build_pipeline_from_env() -> TrainingDataPipeline:
+def build_pipeline_from_env(*, generate_embeddings: bool = True) -> TrainingDataPipeline:
     """Construct a TrainingDataPipeline from INTERVALS_*/SUPABASE_* env vars."""
     athlete_id = os.getenv("INTERVALS_ATHLETE_ID")
     icu_api_key = os.getenv("INTERVALS_API_KEY")
-    supabase_uri = os.getenv("SUPABASE_DB_URI")
+    supabase_uri = os.getenv("SUPABASE_DB_URI") or os.getenv("SUPABASE_POOLER_DB_URI")
     supabase_pooler_uri = os.getenv("SUPABASE_POOLER_DB_URI")
 
     if not all([athlete_id, icu_api_key, supabase_uri]):
-        raise ValueError("Missing configuration in .env. Required: INTERVALS_ATHLETE_ID, INTERVALS_API_KEY, SUPABASE_DB_URI.")
+        raise ValueError("Required: INTERVALS_ATHLETE_ID, INTERVALS_API_KEY, and a Supabase database URI.")
 
     return TrainingDataPipeline(
         athlete_id=athlete_id,
         icu_api_key=icu_api_key,
         db_uri=supabase_uri,
-        fallback_db_uri=supabase_pooler_uri,
+        fallback_db_uri=supabase_pooler_uri if supabase_pooler_uri != supabase_uri else None,
+        generate_embeddings=generate_embeddings,
     )
 
 
