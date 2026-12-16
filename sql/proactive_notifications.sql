@@ -10,13 +10,15 @@ CREATE TABLE IF NOT EXISTS daily_wellness (
     sleep_seconds integer,
     sleep_score numeric,
     avg_sleep_hr numeric,
-    synced_at timestamptz NOT NULL DEFAULT now()
+    synced_at timestamptz NOT NULL DEFAULT now(),
+    last_metric_change_at timestamptz
 );
 
 ALTER TABLE daily_wellness ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS sleep_seconds integer;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS sleep_score numeric;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS avg_sleep_hr numeric;
+ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS last_metric_change_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS activity_events (
     activity_id text PRIMARY KEY,

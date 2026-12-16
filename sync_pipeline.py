@@ -151,7 +151,7 @@ class TrainingDataPipeline:
             self.db_conn.commit()
         
     def sync_daily_wellness(self, start_date: date, end_date: date) -> int:
-        """Upsert daily weight, steps, and resting HR from Intervals.icu."""
+        """Upsert daily wellness records and log response and metric-change diagnostics."""
         records = self.icu_client._get(
             f"/api/v1/athlete/{self.athlete_id}/wellness",
             params={"oldest": start_date.isoformat(), "newest": end_date.isoformat()},
@@ -159,9 +159,11 @@ class TrainingDataPipeline:
         upsert_query = """
                 INSERT INTO daily_wellness (
                     wellness_date, weight_kg, steps, resting_hr,
-                    sleep_seconds, sleep_score, avg_sleep_hr
+                    sleep_seconds, sleep_score, avg_sleep_hr,
+                    synced_at, last_metric_change_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, now(),
+                        CASE WHEN %s THEN now() ELSE NULL END)
         ON CONFLICT (wellness_date) DO UPDATE SET
             weight_kg = COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
             steps = COALESCE(EXCLUDED.steps, daily_wellness.steps),
@@ -169,36 +171,125 @@ class TrainingDataPipeline:
                     sleep_seconds = COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
                     sleep_score = COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
                     avg_sleep_hr = COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr),
-            synced_at = now();
+            synced_at = now(),
+            last_metric_change_at = CASE
+                WHEN EXCLUDED.last_metric_change_at IS NOT NULL
+                THEN EXCLUDED.last_metric_change_at
+                ELSE daily_wellness.last_metric_change_at
+            END;
         """
         upserted = 0
+        changed = 0
+        unchanged = 0
+        invalid_records = 0
+        records_by_date = {}
+
+        for record in records:
+            wellness_id = record.get("id")
+            if not wellness_id:
+                invalid_records += 1
+                continue
+            try:
+                wellness_date = datetime.strptime(str(wellness_id), "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                invalid_records += 1
+                continue
+            if not start_date <= wellness_date <= end_date:
+                continue
+            records_by_date[wellness_date] = record
+
         with self.db_conn.cursor() as cursor:
-            for record in records:
-                wellness_id = record.get("id")
-                if not wellness_id:
+            for offset in range((end_date - start_date).days + 1):
+                wellness_date = start_date + timedelta(days=offset)
+                record = records_by_date.get(wellness_date)
+                if record is None:
+                    print(f"Daily wellness diagnostic {wellness_date}: missing")
                     continue
-                try:
-                    wellness_date = datetime.strptime(str(wellness_id), "%Y-%m-%d").date()
-                except ValueError:
-                    continue
+
                 weight = record.get("weight")
                 if isinstance(weight, bool):
                     weight = None
+                incoming = (
+                    weight,
+                    record.get("steps"),
+                    record.get("restingHR"),
+                    record.get("sleepSecs"),
+                    record.get("sleepScore"),
+                    record.get("avgSleepingHR"),
+                )
+                field_names = (
+                    "weight_kg",
+                    "steps",
+                    "resting_hr",
+                    "sleep_seconds",
+                    "sleep_score",
+                    "avg_sleep_hr",
+                )
+                present_fields = [
+                    name for name, value in zip(field_names, incoming) if value is not None
+                ]
+                core_fields = (
+                    "steps",
+                    "resting_hr",
+                    "sleep_seconds",
+                    "sleep_score",
+                    "avg_sleep_hr",
+                )
+                present_core_fields = sum(
+                    1 for name in core_fields if name in present_fields
+                )
+
+                cursor.execute(
+                    """
+                    SELECT weight_kg, steps, resting_hr, sleep_seconds, sleep_score, avg_sleep_hr
+                    FROM daily_wellness
+                    WHERE wellness_date = %s
+                    """,
+                    (wellness_date,),
+                )
+                existing = cursor.fetchone()
+
+                if existing is None:
+                    metric_changed = any(value is not None for value in incoming)
+                else:
+                    effective = tuple(
+                        incoming_value if incoming_value is not None else existing_value
+                        for incoming_value, existing_value in zip(incoming, existing)
+                    )
+                    metric_changed = effective != existing
+
+                if not present_fields:
+                    category = "empty"
+                elif present_core_fields == len(core_fields):
+                    category = "populated"
+                else:
+                    category = "partial"
+
                 cursor.execute(
                     upsert_query,
-                        (
-                            wellness_date,
-                            weight,
-                            record.get("steps"),
-                            record.get("restingHR"),
-                            record.get("sleepSecs"),
-                            record.get("sleepScore"),
-                            record.get("avgSleepingHR"),
-                        ),
+                    (
+                        wellness_date,
+                        *incoming,
+                        metric_changed,
+                    ),
                 )
                 upserted += 1
+                if metric_changed:
+                    changed += 1
+                else:
+                    unchanged += 1
+                present = ",".join(present_fields) if present_fields else "none"
+                change_state = "changed" if metric_changed else "unchanged"
+                print(
+                    f"Daily wellness diagnostic {wellness_date}: {category}; "
+                    f"present_fields={present}; metrics={change_state}"
+                )
         self.db_conn.commit()
-        print(f"Synced {upserted} daily wellness records.")
+        print(
+            f"Daily wellness range {start_date} to {end_date}: "
+            f"synced={upserted}, changed={changed}, unchanged={unchanged}, "
+            f"invalid={invalid_records}"
+        )
         return upserted
 
     def _generate_pending_embeddings(self):
