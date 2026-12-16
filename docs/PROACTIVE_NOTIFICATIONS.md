@@ -121,6 +121,15 @@ The caller must be able to reach the coach API and send `Authorization: Bearer <
 Schedule against `Europe/Madrid` or calculate the previous week using that timezone; do not
 assume a fixed UTC offset across daylight-saving changes.
 
+### Wellness sync diagnostics
+
+The wellness sync logs the requested inclusive date range without payload values or credentials.
+For each date it reports whether the API record is `missing`, `empty`, `partial`, or `populated`
+and lists the mapped field names that were present. `weight_kg` is optional and does not make
+an otherwise populated day empty. `synced_at` is updated on every valid upsert, while
+`last_metric_change_at` is updated only when a non-null metric changes. Null API values preserve
+existing database values.
+
 ## Event Lifecycle
 
 1. The receiver validates the configured webhook secret with a constant-time comparison.
