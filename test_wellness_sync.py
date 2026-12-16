@@ -41,7 +41,9 @@ class FakeCursor:
     def __exit__(self, *_args):
         return False
 
-    def execute(self, query, params):
+    def execute(self, query, params=()):
+        if "FROM injury_logs" in query:
+            return
         if "FROM daily_wellness" in query:
             self.next_row = self.state.get(params[0])
             return
@@ -147,3 +149,15 @@ def test_weight_only_record_is_partial(capsys):
     output = capsys.readouterr().out
     assert "2026-12-15: partial" in output
     assert "present_fields=weight_kg" in output
+
+
+def test_sync_does_not_load_embedding_model_without_pending_rows(capsys):
+    pipeline = TrainingDataPipeline.__new__(TrainingDataPipeline)
+    pipeline.db_conn = FakeConnection()
+    pipeline.encoder = None
+
+    pipeline._generate_pending_embeddings()
+
+    output = capsys.readouterr().out
+    assert "No pending embeddings to compute." in output
+    assert "Loading local embedding model" not in output

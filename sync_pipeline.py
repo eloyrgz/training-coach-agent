@@ -16,13 +16,9 @@ class TrainingDataPipeline:
         self.athlete_id = athlete_id
         self.icu_client = IntervalsClient(athlete_id=athlete_id, api_key=icu_api_key)
         self.db_conn = self._connect_with_fallback(db_uri, fallback_db_uri)
-        
-        self.encoder = None
-        if generate_embeddings:
-            from sentence_transformers import SentenceTransformer
 
-            print("Loading local embedding model (all-MiniLM-L6-v2)...")
-            self.encoder = SentenceTransformer('all-MiniLM-L6-v2')
+        self.generate_embeddings = generate_embeddings
+        self.encoder = None
 
     def _connect_with_fallback(self, primary_uri: str, fallback_uri: str | None):
         try:
@@ -85,7 +81,7 @@ class TrainingDataPipeline:
             newest=end_date.isoformat(),
         )
         self._store_activities(activities)
-        if self.encoder is not None:
+        if self.generate_embeddings:
             print("Metrics synced successfully. Processing vector embeddings...")
             self._generate_pending_embeddings()
         self.sync_daily_wellness(start_date, end_date)
@@ -96,7 +92,7 @@ class TrainingDataPipeline:
             raise ValueError(f"Intervals.icu returned an unexpected activity for {activity_id}")
         activity_date = date.fromisoformat(str(activity["start_date_local"])[:10])
         self._store_activities([activity])
-        if self.encoder is not None:
+        if self.generate_embeddings:
             self._generate_pending_embeddings()
         self.sync_daily_wellness(activity_date, activity_date)
 
@@ -300,7 +296,13 @@ class TrainingDataPipeline:
             if not pending_rows:
                 print("No pending embeddings to compute.")
                 return
-                
+
+            if self.encoder is None:
+                from sentence_transformers import SentenceTransformer
+
+                print("Loading local embedding model (all-MiniLM-L6-v2)...")
+                self.encoder = SentenceTransformer('all-MiniLM-L6-v2')
+
             print(f"Computing embeddings for {len(pending_rows)} records...")
             for row_id, text in pending_rows:
                 vector = self.encoder.encode(text).tolist()

@@ -41,7 +41,7 @@ intervals-icu-client  ◄── shared package (github.com/eloyrgz/intervals-icu
 
 | File | Purpose |
 |---|---|
-| `sync_pipeline.py` | ETL script — fetches activities from Intervals.icu, upserts metrics to Supabase, computes and stores pgvector embeddings for workout notes |
+| `sync_pipeline.py` | ETL script — fetches activities from Intervals.icu, upserts metrics to Supabase, and computes embeddings for workout notes that need them |
 | `agent_memory.py` | Supabase DB access layer — all SQL queries used by the agent (activities, metrics, summaries, vector search) |
 | `coach_tools.py` | LangChain tool definitions exposed to the LLM — wraps `agent_memory.py` methods as callable tools |
 | `chat_agent.py` | Conversational agent — orchestrates the LLM + tool call loop; also runnable as a CLI (`python chat_agent.py`) |

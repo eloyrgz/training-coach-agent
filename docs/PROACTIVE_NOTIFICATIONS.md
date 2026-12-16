@@ -113,7 +113,8 @@ and next-week suggestions, plus a plain-text alternative. The sync fetches daily
 records from Intervals.icu (`id`, `weight`, `steps`, `restingHR`, `sleepSecs`, `sleepScore`,
 `avgSleepingHR`) into `daily_wellness`. The email shows sleep metrics per day and email-safe
 daily charts; missing values display as unavailable. Run `python sync_pipeline.py --days 90`
-to backfill recent activity and wellness records. The week-start primary key
+to backfill recent activity and wellness records. The local embedding model is loaded only
+when workout notes are waiting for embeddings. The week-start primary key
 prevents concurrent or repeated sends; failed and abandoned claims can be retried. Resend
 receives a stable idempotency key for the week to cover a crash after provider acceptance
 but before the database records success.
