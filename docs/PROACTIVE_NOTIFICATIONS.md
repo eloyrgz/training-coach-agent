@@ -32,6 +32,17 @@ The webhook receiver is a separate FastAPI app. It does not expose the coach's c
 7. Visit `https://intervals-webhook.err-hass.duckdns.org/oauth/start`, approve `ACTIVITY:READ`, and copy the athlete ID shown by the success page into `INTERVALS_WEBHOOK_ATHLETE_ID`.
 8. Restart the webhook receiver after changing its environment.
 
+If the router exposes HTTPS on external port 8443 while NGINX still listens
+on internal 443, include `:8443` in all three public URLs above. Set
+`INTERVALS_OAUTH_REDIRECT_URI=https://intervals-webhook.err-hass.duckdns.org:8443/oauth/callback`
+in the receiver's environment and register that exact callback in the
+Intervals app. Both authorization and token exchange use this setting; when
+unset it retains the portless callback for existing deployments. Update the
+app's webhook destination separately; the receiver does not configure it.
+Restart the receiver and start a fresh OAuth flow after any callback change.
+The proxy preserves `$http_host` and advertises `X-Forwarded-Port 8443`;
+adjust the forwarded port for deployments using a different mapping.
+
 The callback validates a random, single-use `state` value that expires after five minutes. State is held in process memory, so run exactly one Uvicorn worker and restart the flow if the service restarts before the callback. It exchanges the authorization code server-side, validates the granted scope, displays only the athlete ID, and discards the returned access token. The OAuth callback is excluded from NGINX access logging, and the webhook service runs Uvicorn with access logging disabled so query codes and payload secrets are not logged.
 
 The personal API-key identity (`INTERVALS_ATHLETE_ID`) can differ from the OAuth athlete ID in webhook payloads. The receiver prefers `INTERVALS_WEBHOOK_ATHLETE_ID` and falls back to `INTERVALS_ATHLETE_ID` only when the override is unset.
@@ -47,6 +58,7 @@ Keep these values in `training-coach-agent/.env`; do not paste secrets into chat
 | `INTERVALS_WEBHOOK_SECRET` | Shared secret configured in Intervals.icu's app webhook settings; sent in the JSON body |
 | `INTERVALS_OAUTH_CLIENT_ID` | Approved Intervals.icu OAuth app client ID |
 | `INTERVALS_OAUTH_CLIENT_SECRET` | OAuth app secret used only for server-side code exchange |
+| `INTERVALS_OAUTH_REDIRECT_URI` | Exact registered public callback, including any non-default external port; defaults to the callback above |
 | `INTERVALS_WEBHOOK_ATHLETE_ID` | Athlete ID returned by OAuth; used to filter webhook events |
 | `INTERVALS_ATHLETE_ID` | Personal API-key athlete ID used by the sync/polling client and webhook fallback |
 | `INTERVALS_API_KEY` | Personal API key for the existing sync and activity writeback client |
