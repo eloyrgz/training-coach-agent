@@ -32,16 +32,13 @@ The webhook receiver is a separate FastAPI app. It does not expose the coach's c
 7. Visit `https://intervals-webhook.err-hass.duckdns.org/oauth/start`, approve `ACTIVITY:READ`, and copy the athlete ID shown by the success page into `INTERVALS_WEBHOOK_ATHLETE_ID`.
 8. Restart the webhook receiver after changing its environment.
 
-If the router exposes HTTPS on external port 8443 while NGINX still listens
-on internal 443, include `:8443` in all three public URLs above. Set
-`INTERVALS_OAUTH_REDIRECT_URI=https://intervals-webhook.err-hass.duckdns.org:8443/oauth/callback`
-in the receiver's environment and register that exact callback in the
-Intervals app. Both authorization and token exchange use this setting; when
-unset it retains the portless callback for existing deployments. Update the
-app's webhook destination separately; the receiver does not configure it.
-Restart the receiver and start a fresh OAuth flow after any callback change.
-The proxy preserves `$http_host` and advertises `X-Forwarded-Port 8443`;
-adjust the forwarded port for deployments using a different mapping.
+The proxy preserves `$http_host` and advertises `X-Forwarded-Port 443`.
+If migrating from a nonstandard port, remove any old
+`INTERVALS_OAUTH_REDIRECT_URI` override or set it to the exact callback above.
+Both authorization and token exchange use this setting; when unset it defaults
+to that callback. Update the app's registered callback and webhook destination
+separately, restart the receiver, and start a fresh OAuth flow.
+For a different external mapping, adjust the forwarded port and URLs together.
 
 The callback validates a random, single-use `state` value that expires after five minutes. State is held in process memory, so run exactly one Uvicorn worker and restart the flow if the service restarts before the callback. It exchanges the authorization code server-side, validates the granted scope, displays only the athlete ID, and discards the returned access token. The OAuth callback is excluded from NGINX access logging, and the webhook service runs Uvicorn with access logging disabled so query codes and payload secrets are not logged.
 
