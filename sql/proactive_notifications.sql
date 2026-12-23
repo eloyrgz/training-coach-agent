@@ -1,6 +1,7 @@
 ALTER TABLE training_metrics ADD COLUMN IF NOT EXISTS feel smallint;
 ALTER TABLE training_metrics ADD COLUMN IF NOT EXISTS average_hr numeric;
 ALTER TABLE training_metrics ADD COLUMN IF NOT EXISTS calories numeric;
+ALTER TABLE training_metrics ADD COLUMN IF NOT EXISTS is_deleted boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS daily_wellness (
     wellness_date date PRIMARY KEY,
@@ -23,7 +24,7 @@ ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS last_metric_change_at timest
 CREATE TABLE IF NOT EXISTS activity_events (
     activity_id text PRIMARY KEY,
     status text NOT NULL DEFAULT 'queued'
-        CHECK (status IN ('queued', 'processing', 'awaiting_feedback', 'done', 'failed')),
+        CHECK (status IN ('queued', 'processing', 'awaiting_feedback', 'done', 'failed', 'deleted')),
     summary text,
     note text,
     scheduled_at timestamptz NOT NULL DEFAULT now(),
@@ -34,6 +35,10 @@ CREATE TABLE IF NOT EXISTS activity_events (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE activity_events DROP CONSTRAINT IF EXISTS activity_events_status_check;
+ALTER TABLE activity_events ADD CONSTRAINT activity_events_status_check
+    CHECK (status IN ('queued', 'processing', 'awaiting_feedback', 'done', 'failed', 'deleted'));
 
 ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS note text;
 

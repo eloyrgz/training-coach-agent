@@ -257,7 +257,8 @@ curl --fail -X POST http://localhost:8000/weekly-recap \
 
 Configure the Resend sender and set all three recap email variables above. Apply or rerun
 `sql/proactive_notifications.sql`; its idempotent `ALTER TABLE` statements add feel, HR,
-calories, and sleep columns and create the RLS-protected daily wellness table. The endpoint accepts the current Monday-start week only on Sunday from 21:00
+calories, activity deletion state, notification deletion status, and sleep columns and create
+the RLS-protected daily wellness table. The endpoint accepts the current Monday-start week only on Sunday from 21:00
 Europe/Madrid. Duplicate or concurrent requests do not send another email. The included
 systemd user timer runs every Sunday at 21:00 Europe/Madrid. Install and enable it with:
 
@@ -276,6 +277,11 @@ daily wellness endpoint. Run `python sync_pipeline.py --days 90` after applying 
 to backfill wellness history and calories for recent activities. Feel, average heart rate, and
 calories are populated for activities synced after the migration. The one-shot runner calls the local API with the current week's Monday
 as `week_start` at the Sunday cutoff.
+
+Activity sync reconciles omissions only after a non-empty bulk response and a successful
+per-ID lookup returning HTTP 404. Confirmed deletions are soft-deleted, excluded from activity
+and aggregate queries, and their pending notification state is closed. Later upserts reactivate
+restored activities; empty or failed responses do not delete local records.
 
 Proactive notification architecture, OAuth setup, deployment, event lifecycle, feedback behavior, and troubleshooting are documented in [docs/PROACTIVE_NOTIFICATIONS.md](docs/PROACTIVE_NOTIFICATIONS.md). Apply `sql/proactive_notifications.sql` before using notifications on a new database.
 

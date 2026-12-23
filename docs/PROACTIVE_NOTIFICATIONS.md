@@ -67,7 +67,12 @@ The schema is in `sql/proactive_notifications.sql`. It creates:
 - `pending_input`: one expiring note prompt per private Telegram chat.
 - `weekly_recaps`: one idempotency and delivery-state row per Monday week start.
 
-Apply the migration once to a new Supabase database before enabling the worker. It uses `IF NOT EXISTS` for repeat-safe setup. RPE remains canonical in `training_metrics`; the event table is notification state, not a duplicate activity metrics table.
+Apply the migration to a new Supabase database before enabling the worker, and rerun it on
+existing databases to add the activity deletion flag and terminal `deleted` notification state.
+The sync preserves deleted activity rows but excludes them from coach queries and aggregates;
+only an activity-specific HTTP 404 after a usable bulk sync response confirms deletion. RPE
+remains canonical in `training_metrics`; the event table is notification state, not a duplicate
+activity metrics table.
 
 ## Deployment
 

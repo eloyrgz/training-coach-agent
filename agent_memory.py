@@ -107,6 +107,11 @@ class SupabaseAgentMemory:
             select_columns="log_date::text as date, original_text as text",
             threshold=threshold,
             limit=limit,
+            extra_where="("
+                "log_type <> 'workout_note' OR activity_id IS NULL "
+                "OR EXISTS (SELECT 1 FROM training_metrics "
+                "WHERE training_metrics.activity_id = injury_logs.activity_id "
+                "AND training_metrics.is_deleted = false))",
         )
         return [
             {
@@ -125,6 +130,7 @@ class SupabaseAgentMemory:
             moving_time_seconds, elevation_gain_meters, rpe, 
             icu_load, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
+        WHERE is_deleted = false
         ORDER BY activity_date DESC
         LIMIT 1;
         """
@@ -232,7 +238,7 @@ class SupabaseAgentMemory:
             distance_meters, moving_time_seconds, elevation_gain_meters, calories,
             rpe, icu_load, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
-        WHERE activity_id = %s
+        WHERE activity_id = %s AND is_deleted = false
         LIMIT 1;
         """
         try:
@@ -250,6 +256,7 @@ class SupabaseAgentMemory:
         SELECT metric.activity_id
         FROM training_metrics AS metric
         WHERE metric.activity_date::date >= CURRENT_DATE - %s
+            AND metric.is_deleted = false
             AND metric.moving_time_seconds >= 300
             AND metric.rpe IS NULL
             AND NOT EXISTS (
@@ -382,14 +389,21 @@ class SupabaseAgentMemory:
                 cursor.execute(
                     """
                     INSERT INTO pending_input (chat_id, activity_id, expires_at)
-                    VALUES (%s, %s, %s)
+                    SELECT %s, %s, %s
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM activity_events
+                        WHERE activity_id = %s AND status = 'awaiting_feedback'
+                    )
                     ON CONFLICT (chat_id) DO UPDATE SET
                         activity_id = EXCLUDED.activity_id,
                         expires_at = EXCLUDED.expires_at,
                         created_at = now();
                     """,
-                    (chat_id, activity_id, expires_at),
+                    (chat_id, activity_id, expires_at, activity_id),
                 )
+                if cursor.rowcount != 1:
+                    return False
                 self.conn.commit()
                 return True
         except Exception as e:
@@ -438,7 +452,7 @@ class SupabaseAgentMemory:
         try:
             with self._cursor() as cursor:
                 cursor.execute(
-                    "UPDATE activity_events SET note = %s, updated_at = now() WHERE activity_id = %s;",
+                    "UPDATE activity_events SET note = %s, updated_at = now() WHERE activity_id = %s AND status = 'awaiting_feedback';",
                     (note, activity_id),
                 )
                 saved = cursor.rowcount == 1
@@ -466,6 +480,7 @@ class SupabaseAgentMemory:
             distance_meters, moving_time_seconds, elevation_gain_meters, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
+        WHERE is_deleted = false
         ORDER BY {sort_column} DESC NULLS LAST
         LIMIT %s;
         """
@@ -488,6 +503,7 @@ class SupabaseAgentMemory:
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
         """
         params: list = [start_date, end_date]
         if activity_type:
@@ -526,6 +542,7 @@ class SupabaseAgentMemory:
                 FILTER (WHERE form_tsb IS NOT NULL))[1] AS last_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
         GROUP BY 1
         ORDER BY 1;
         """
@@ -643,10 +660,11 @@ class SupabaseAgentMemory:
             MIN(form_tsb)               AS lowest_tsb,
             COUNT(*)                    AS total_activities
         FROM training_metrics
+        WHERE is_deleted = false
         """
         params: list = []
         if activity_type:
-            base_query += " WHERE LOWER(activity_type) = LOWER(%s)"
+            base_query += " AND LOWER(activity_type) = LOWER(%s)"
             params.append(activity_type)
         base_query += ";"
         try:
@@ -674,6 +692,7 @@ class SupabaseAgentMemory:
             ROUND(AVG(form_tsb)::numeric, 1)                               AS avg_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
         {"AND LOWER(activity_type) = LOWER(%s)" if activity_type else ""}
         GROUP BY 1
         ORDER BY 1 DESC;
@@ -702,6 +721,7 @@ class SupabaseAgentMemory:
             MIN(form_tsb)               AS lowest_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
             AND fitness_ctl IS NOT NULL
         GROUP BY 1
         ORDER BY 1 ASC;
@@ -725,6 +745,7 @@ class SupabaseAgentMemory:
             ROUND(SUM(elevation_gain_meters)::numeric)           AS total_elevation_m
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
         GROUP BY activity_type
         ORDER BY total_hours DESC;
         """
@@ -746,6 +767,7 @@ class SupabaseAgentMemory:
             SELECT DISTINCT activity_date::date AS day
             FROM training_metrics
             WHERE activity_date::date BETWEEN %s AND %s
+                AND is_deleted = false
         )
         SELECT
             COUNT(*)                                            AS total_days,
@@ -778,6 +800,7 @@ class SupabaseAgentMemory:
             ROUND(AVG(rpe)::numeric, 1)                              AS avg_rpe
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
+            AND is_deleted = false
         {sport_filter};
         """
         sport_filter = "AND LOWER(activity_type) = LOWER(%s)" if activity_type else ""
@@ -807,6 +830,7 @@ class SupabaseAgentMemory:
         WITH active_days AS (
             SELECT DISTINCT activity_date::date AS day
             FROM training_metrics
+            WHERE is_deleted = false
             ORDER BY day
         ),
         groups AS (
@@ -849,7 +873,7 @@ class SupabaseAgentMemory:
                     """
                     SELECT activity_id, activity_name, activity_type
                     FROM training_metrics
-                    WHERE activity_date::date = %s
+                    WHERE activity_date::date = %s AND is_deleted = false
                     ORDER BY activity_date;
                     """,
                     (target_date,),
@@ -864,7 +888,7 @@ class SupabaseAgentMemory:
         try:
             with self._cursor() as cur:
                 cur.execute(
-                    "UPDATE training_metrics SET rpe = %s WHERE activity_id = %s;",
+                    "UPDATE training_metrics SET rpe = %s WHERE activity_id = %s AND is_deleted = false;",
                     (rpe, activity_id),
                 )
                 self.conn.commit()
