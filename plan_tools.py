@@ -6,6 +6,7 @@ so the chat agent can generate, list, and manage training plans conversationally
 from __future__ import annotations
 
 import os
+import re
 from datetime import date, time
 from pathlib import Path
 from typing import Optional
@@ -61,7 +62,8 @@ def search_running_workouts(
     """Find running workouts in Supabase that match the configured Intervals library folder.
     query searches workout names/codes (e.g. RF5); workout_type filters the local
     classification (e.g. Foundation, Long Run). duration_max is in minutes.
-    Returns workout_uid for schedule_running_workout, duration, intensity and purpose.
+    Returns workout_uid for scheduling and intervals_workout_id for
+    get_running_workout_details, plus duration, intensity and purpose.
     """
     try:
         folder_id = int(os.environ["INTERVALS_WORKOUT_FOLDER_ID"])
@@ -102,7 +104,7 @@ def search_running_workouts(
     results = []
     for row in rows:
         matches = _running_library_matches(row[1], index)
-        if len(matches) != 1:
+        if len(matches) != 1 or not re.fullmatch(r"[1-9][0-9]*", str(matches[0].get("id", ""))):
             continue
         results.append({
             "workout_uid": row[0], "name": row[1], "workout_type": row[2],
@@ -113,6 +115,100 @@ def search_running_workouts(
         if len(results) >= max(1, min(limit, 50)):
             break
     return results
+
+
+def _annotate_workout_steps(steps: list) -> list:
+    annotated = []
+    for step in steps:
+        if not isinstance(step, dict):
+            annotated.append(step)
+            continue
+        item = dict(step)
+        if isinstance(step.get("steps"), list):
+            item["steps"] = _annotate_workout_steps(step["steps"])
+        else:
+            target_fields = ("pace", "power", "hr", "heart_rate", "effort", "rpe", "maxeffort")
+            item["intensity_target_status"] = (
+                "provided" if any(step.get(field) for field in target_fields) else "not_provided"
+            )
+        annotated.append(item)
+    return annotated
+
+
+def _fixed_steps_duration(steps: list) -> Optional[float]:
+    """Sum fixed-duration steps only; distance, optional and open-ended steps are unknown."""
+    total = 0
+    for step in steps:
+        if not isinstance(step, dict) or step.get("optional") or step.get("until_lap_press"):
+            return None
+        if "press lap" in str(step.get("text", "")).lower():
+            return None
+        if "steps" in step:
+            children, reps = step["steps"], step.get("reps")
+            if not isinstance(children, list) or not children or isinstance(reps, bool) or not isinstance(reps, int) or reps < 1:
+                return None
+            duration = _fixed_steps_duration(children)
+            if duration is None:
+                return None
+            total += duration * reps
+        else:
+            duration = step.get("duration")
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration < 0:
+                return None
+            total += duration
+    return total
+
+
+@tool
+def get_running_workout_details(intervals_workout_id: int | str) -> dict:
+    """Retrieve a running workout's complete structure from Intervals.icu.
+
+    Pass intervals_workout_id directly from search_running_workouts. Durations
+    are seconds; steps and targets retain their original Intervals.icu fields.
+    Missing intensity targets are explicitly marked, not inferred from text.
+    """
+    workout_id = str(intervals_workout_id)
+    if not re.fullmatch(r"[1-9][0-9]*", workout_id):
+        return {"error": "Invalid Intervals workout ID. Use intervals_workout_id from search_running_workouts."}
+    client = IntervalsClient.from_env()
+    if not client:
+        return {"error": "Intervals.icu credentials not configured. Set INTERVALS_ATHLETE_ID and INTERVALS_API_KEY."}
+    try:
+        remote = client.get_workout(workout_id)
+    except IntervalsAPIError as error:
+        if error.status_code == 404:
+            return {"error": f"Workout {workout_id} was not found on Intervals.icu. Search again for a current ID."}
+        return {"error": f"Failed to fetch workout {workout_id} from Intervals.icu: {error}"}
+    if not isinstance(remote, dict) or str(remote.get("id")) != workout_id:
+        return {"error": "Intervals.icu returned an invalid workout response. Search again or retry later."}
+    if remote.get("type") not in ("Run", "TrailRun"):
+        return {"error": f"Workout {workout_id} is not a running workout. Search for a running workout ID."}
+
+    doc = remote.get("workout_doc")
+    if doc is not None and not isinstance(doc, dict):
+        return {"error": "Intervals.icu returned an invalid workout structure. Retry or inspect it on Intervals.icu."}
+    steps = doc.get("steps") if doc else None
+    if steps is not None and not isinstance(steps, list):
+        return {"error": "Intervals.icu returned invalid workout steps. Retry or inspect them on Intervals.icu."}
+    calculated = _fixed_steps_duration(steps) if steps else None
+    reported = remote.get("moving_time")
+    doc_duration = doc.get("duration") if doc else None
+    durations = [value for value in (reported, doc_duration, calculated)
+                 if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    return {
+        "intervals_workout_id": remote["id"],
+        "name": remote.get("name"),
+        "type": remote.get("type"),
+        "description": remote.get("description"),
+        "source": "Intervals.icu",
+        "total_duration_seconds": reported if reported is not None else doc_duration,
+        "workout_doc_duration_seconds": doc_duration,
+        "fixed_steps_duration_seconds": calculated,
+        "duration_discrepancy": len(set(durations)) > 1 if len(durations) >= 2 else None,
+        "steps": _annotate_workout_steps(steps) if steps is not None else None,
+        "structure_status": "available" if steps else "not_available",
+        "workout_doc": doc,
+    }
 
 
 @tool
@@ -561,6 +657,7 @@ def delete_plan(instance_id: Optional[int] = None) -> dict:
 
 PLAN_TOOLS = [
     search_running_workouts,
+    get_running_workout_details,
     schedule_running_workout,
     list_blueprints,
     generate_training_plan,

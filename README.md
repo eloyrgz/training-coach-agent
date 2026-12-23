@@ -172,6 +172,18 @@ Ask the coach, for example: "Find a foundation run under 45 minutes" or
 `plan_gen.workout_library` (or `PLAN_GEN_SCHEMA`) and matches workout names/codes
 to running workouts in `INTERVALS_WORKOUT_FOLDER_ID`.
 
+To inspect a workout's intervals before scheduling, pass the search result's
+`intervals_workout_id` to `get_running_workout_details`. It retrieves the
+Intervals.icu workout document, preserving nested steps and targets. Missing
+targets and unavailable structures are marked explicitly. Duration fields are
+in seconds; fixed-step totals are omitted when they cannot be calculated and
+disagreements between available totals are flagged.
+
+For MCP clients, run `python mcp_server.py` using stdio transport. The local
+server exposes `search_running_workouts` and `get_running_workout_details`; it
+uses the same database, Intervals.icu credentials and folder configuration as
+the coach.
+
 After the workout and date are clear, it schedules just that workout in
 Intervals.icu with the library's structured steps, duration and description.
 Missing or ambiguous matches are not scheduled. Repeating the same workout/date

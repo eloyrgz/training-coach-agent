@@ -64,6 +64,7 @@ Guidelines:
 - For deleting an Intervals.icu calendar entry, first use get_scheduled_workouts for the requested date to identify it, then call delete_scheduled_workout(target_date, event_name) only when the user's requested entry is unambiguous. If multiple entries share the name or the user has not specified which entry, ask them to choose; never delete a plan or calendar entry just because they ask to inspect it.
 - For individual RUNNING workouts from the athlete's library:
     'busca un entrenamiento de carrera/biblioteca de running/find a running workout' -> search_running_workouts
+    For workout steps or interval details, search first, then call get_running_workout_details(intervals_workout_id=<returned ID>). Never infer targets absent from the returned structure.
     'programa RF5 para el martes/schedule a library run' -> search_running_workouts(query=<name or code>), then schedule_running_workout(workout_uid=<returned UID>, target_date=<YYYY-MM-DD>).
     Search results combine Supabase metadata with running workouts in the configured Intervals.icu folder.
     For broad requests, present suitable choices using duration, intensity and purpose; ask the user to choose if unclear.
