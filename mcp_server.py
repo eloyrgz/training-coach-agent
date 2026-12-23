@@ -1,0 +1,38 @@
+"""Local MCP interface for the running workout library."""
+
+from typing import Optional
+
+from mcp.server.fastmcp import FastMCP
+
+import plan_tools
+
+
+server = FastMCP("Training Coach")
+
+
+@server.tool()
+def search_running_workouts(
+    query: str = "",
+    workout_type: Optional[str] = None,
+    duration_max: Optional[float] = None,
+    limit: int = 10,
+) -> list:
+    """Find running workouts and return their Intervals.icu IDs."""
+    return plan_tools.search_running_workouts.invoke({
+        "query": query,
+        "workout_type": workout_type,
+        "duration_max": duration_max,
+        "limit": limit,
+    })
+
+
+@server.tool()
+def get_running_workout_details(intervals_workout_id: int | str) -> dict:
+    """Retrieve ordered running workout steps using an ID returned by search."""
+    return plan_tools.get_running_workout_details.invoke({
+        "intervals_workout_id": intervals_workout_id,
+    })
+
+
+if __name__ == "__main__":
+    server.run(transport="stdio")
