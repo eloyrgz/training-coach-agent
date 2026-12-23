@@ -241,39 +241,53 @@ class TrainingDataPipeline:
         
     def sync_daily_wellness(self, start_date: date, end_date: date) -> int:
         """Upsert daily wellness records and log response and metric-change diagnostics."""
+        if start_date > end_date:
+            raise ValueError("Wellness start date must not be after end date")
+        print(f"Requesting daily wellness range {start_date} to {end_date}")
         records = self.icu_client._get(
             f"/api/v1/athlete/{self.athlete_id}/wellness",
             params={"oldest": start_date.isoformat(), "newest": end_date.isoformat()},
         )
+        if not isinstance(records, list):
+            raise ValueError("Intervals.icu returned an invalid wellness list")
         upsert_query = """
-                INSERT INTO daily_wellness (
-                    wellness_date, weight_kg, steps, resting_hr,
-                    sleep_seconds, sleep_score, avg_sleep_hr,
-                    synced_at, last_metric_change_at
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, now(),
-                        CASE WHEN %s THEN now() ELSE NULL END)
-        ON CONFLICT (wellness_date) DO UPDATE SET
-            weight_kg = COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
-            steps = COALESCE(EXCLUDED.steps, daily_wellness.steps),
-            resting_hr = COALESCE(EXCLUDED.resting_hr, daily_wellness.resting_hr),
-                    sleep_seconds = COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
-                    sleep_score = COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
-                    avg_sleep_hr = COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr),
-            synced_at = now(),
-            last_metric_change_at = CASE
-                WHEN EXCLUDED.last_metric_change_at IS NOT NULL
-                THEN EXCLUDED.last_metric_change_at
-                ELSE daily_wellness.last_metric_change_at
-            END;
+            INSERT INTO daily_wellness (
+                wellness_date, weight_kg, steps, resting_hr, sleep_seconds,
+                sleep_score, avg_sleep_hr, synced_at, last_metric_change_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp(),
+                    CASE WHEN %s THEN clock_timestamp() ELSE NULL END)
+            ON CONFLICT (wellness_date) DO UPDATE SET
+                weight_kg = COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
+                steps = COALESCE(EXCLUDED.steps, daily_wellness.steps),
+                resting_hr = COALESCE(EXCLUDED.resting_hr, daily_wellness.resting_hr),
+                sleep_seconds = COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
+                sleep_score = COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
+                avg_sleep_hr = COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr),
+                synced_at = clock_timestamp(),
+                last_metric_change_at = clock_timestamp()
+            WHERE (daily_wellness.weight_kg, daily_wellness.steps, daily_wellness.resting_hr,
+                   daily_wellness.sleep_seconds, daily_wellness.sleep_score, daily_wellness.avg_sleep_hr)
+                IS DISTINCT FROM
+                  (COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
+                   COALESCE(EXCLUDED.steps, daily_wellness.steps),
+                   COALESCE(EXCLUDED.resting_hr, daily_wellness.resting_hr),
+                   COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
+                   COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
+                   COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr))
+            RETURNING last_metric_change_at IS NOT NULL;
         """
         upserted = 0
         changed = 0
         unchanged = 0
         invalid_records = 0
         records_by_date = {}
+        diagnostics = []
 
         for record in records:
+            if not isinstance(record, dict):
+                invalid_records += 1
+                continue
             wellness_id = record.get("id")
             if not wellness_id:
                 invalid_records += 1
@@ -285,6 +299,8 @@ class TrainingDataPipeline:
                 continue
             if not start_date <= wellness_date <= end_date:
                 continue
+            if wellness_date in records_by_date:
+                raise ValueError(f"Intervals.icu returned duplicate wellness date {wellness_date}")
             records_by_date[wellness_date] = record
 
         with self.db_conn.cursor() as cursor:
@@ -292,7 +308,7 @@ class TrainingDataPipeline:
                 wellness_date = start_date + timedelta(days=offset)
                 record = records_by_date.get(wellness_date)
                 if record is None:
-                    print(f"Daily wellness diagnostic {wellness_date}: missing")
+                    diagnostics.append(f"Daily wellness diagnostic {wellness_date}: missing; present_fields=none")
                     continue
 
                 weight = record.get("weight")
@@ -328,25 +344,6 @@ class TrainingDataPipeline:
                     1 for name in core_fields if name in present_fields
                 )
 
-                cursor.execute(
-                    """
-                    SELECT weight_kg, steps, resting_hr, sleep_seconds, sleep_score, avg_sleep_hr
-                    FROM daily_wellness
-                    WHERE wellness_date = %s
-                    """,
-                    (wellness_date,),
-                )
-                existing = cursor.fetchone()
-
-                if existing is None:
-                    metric_changed = any(value is not None for value in incoming)
-                else:
-                    effective = tuple(
-                        incoming_value if incoming_value is not None else existing_value
-                        for incoming_value, existing_value in zip(incoming, existing)
-                    )
-                    metric_changed = effective != existing
-
                 if not present_fields:
                     category = "empty"
                 elif present_core_fields == len(core_fields):
@@ -359,9 +356,18 @@ class TrainingDataPipeline:
                     (
                         wellness_date,
                         *incoming,
-                        metric_changed,
+                        bool(present_fields),
                     ),
                 )
+                result = cursor.fetchone()
+                if result is None:
+                    cursor.execute(
+                        "UPDATE daily_wellness SET synced_at = clock_timestamp() WHERE wellness_date = %s",
+                        (wellness_date,),
+                    )
+                    metric_changed = False
+                else:
+                    metric_changed = result[0]
                 upserted += 1
                 if metric_changed:
                     changed += 1
@@ -369,11 +375,13 @@ class TrainingDataPipeline:
                     unchanged += 1
                 present = ",".join(present_fields) if present_fields else "none"
                 change_state = "changed" if metric_changed else "unchanged"
-                print(
+                diagnostics.append(
                     f"Daily wellness diagnostic {wellness_date}: {category}; "
                     f"present_fields={present}; metrics={change_state}"
                 )
         self.db_conn.commit()
+        for diagnostic in diagnostics:
+            print(diagnostic)
         print(
             f"Daily wellness range {start_date} to {end_date}: "
             f"synced={upserted}, changed={changed}, unchanged={unchanged}, "

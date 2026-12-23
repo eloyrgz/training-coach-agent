@@ -35,8 +35,8 @@ from sync_pipeline import TrainingDataPipeline
 
 
 class FakeCursor:
-    def __init__(self, state):
-        self.state = state
+    def __init__(self, connection):
+        self.connection = connection
         self.next_row = None
 
     def __enter__(self):
@@ -46,18 +46,29 @@ class FakeCursor:
         return False
 
     def execute(self, query, params):
-        if "FROM daily_wellness" in query:
-            self.next_row = self.state.get(params[0])
+        self.connection.clock += 1
+        if query.startswith("UPDATE daily_wellness SET synced_at"):
+            self.connection.synced_at[params[0]] = self.connection.clock
             return
 
+        assert "IS DISTINCT FROM" in query
+        assert "RETURNING last_metric_change_at IS NOT NULL" in query
         wellness_date = params[0]
         incoming = params[1:7]
-        existing = self.state.get(wellness_date)
+        existing = self.connection.state.get(wellness_date)
         effective = tuple(
             incoming_value if incoming_value is not None else existing_value
             for incoming_value, existing_value in zip(incoming, existing or (None,) * 6)
         )
-        self.state[wellness_date] = effective
+        changed = effective != (existing or (None,) * 6)
+        if existing is not None and not changed:
+            self.next_row = None
+            return
+        self.connection.state[wellness_date] = effective
+        self.connection.synced_at[wellness_date] = self.connection.clock
+        if changed:
+            self.connection.last_metric_change_at[wellness_date] = self.connection.clock
+        self.next_row = (changed,)
 
     def fetchone(self):
         return self.next_row
@@ -69,7 +80,10 @@ class FakeCursor:
 class FakeConnection:
     def __init__(self):
         self.state = {}
-        self.cursor_instance = FakeCursor(self.state)
+        self.synced_at = {}
+        self.last_metric_change_at = {}
+        self.clock = 0
+        self.cursor_instance = FakeCursor(self)
         self.commits = 0
 
     def cursor(self):
@@ -242,6 +256,7 @@ def test_failed_per_id_lookup_aborts_deletion_reconciliation():
 
 
 def test_missing_empty_partial_and_late_arriving_records(capsys):
+    day = date(2026, 12, 14)
     pipeline = make_pipeline([
         {"id": "2026-12-14", "steps": None},
         {"id": "2026-12-15", "steps": 100, "restingHR": None,
@@ -253,6 +268,10 @@ def test_missing_empty_partial_and_late_arriving_records(capsys):
     assert "2026-12-13: missing" in output
     assert "2026-12-14: empty" in output
     assert "2026-12-15: partial" in output
+    assert "Requesting daily wellness range 2026-12-13 to 2026-12-15" in output
+    assert "synced=2, changed=1, unchanged=1" in output
+    assert day not in pipeline.db_conn.last_metric_change_at
+    assert date(2026, 12, 13) not in pipeline.db_conn.state
 
     pipeline.icu_client._get = lambda *_args, **_kwargs: [
         {"id": "2026-12-14", "steps": 5000, "restingHR": 52,
@@ -263,27 +282,36 @@ def test_missing_empty_partial_and_late_arriving_records(capsys):
     assert "2026-12-13: missing" in output
     assert "2026-12-14: populated" in output
     assert "metrics=changed" in output
+    assert pipeline.db_conn.state[day] == (None, 5000, 52, 28000, 85, 47)
+    assert day in pipeline.db_conn.last_metric_change_at
 
 
 def test_null_values_preserve_existing_metrics_and_optional_weight(capsys):
+    day = date(2026, 12, 15)
     pipeline = make_pipeline([
         {"id": "2026-12-15", "steps": 100, "restingHR": 50,
          "sleepSecs": 28000, "sleepScore": 85, "avgSleepingHR": 47,
          "weight": None},
     ])
-    pipeline.sync_daily_wellness(date(2026, 12, 15), date(2026, 12, 15))
+    pipeline.sync_daily_wellness(day, day)
+    first_change = pipeline.db_conn.last_metric_change_at[day]
+    first_sync = pipeline.db_conn.synced_at[day]
+    assert "2026-12-15: populated" in capsys.readouterr().out
 
     pipeline.icu_client._get = lambda *_args, **_kwargs: [
         {"id": "2026-12-15", "steps": 100, "restingHR": None,
          "sleepSecs": 28000, "sleepScore": 85, "avgSleepingHR": 47,
          "weight": None},
     ]
-    pipeline.sync_daily_wellness(date(2026, 12, 15), date(2026, 12, 15))
+    pipeline.sync_daily_wellness(day, day)
     output = capsys.readouterr().out
 
-    assert "2026-12-15: populated" in output
-    assert "present_fields=steps,resting_hr,sleep_seconds,sleep_score,avg_sleep_hr" in output
+    assert "2026-12-15: partial" in output
+    assert "present_fields=steps,sleep_seconds,sleep_score,avg_sleep_hr" in output
     assert "metrics=unchanged" in output
+    assert pipeline.db_conn.state[day] == (None, 100, 50, 28000, 85, 47)
+    assert pipeline.db_conn.last_metric_change_at[day] == first_change
+    assert pipeline.db_conn.synced_at[day] > first_sync
 
 
 def test_empty_record_is_unchanged(capsys):
@@ -294,6 +322,7 @@ def test_empty_record_is_unchanged(capsys):
     output = capsys.readouterr().out
     assert "2026-12-15: empty" in output
     assert "metrics=unchanged" in output
+    assert date(2026, 12, 15) not in pipeline.db_conn.last_metric_change_at
 
 
 def test_weight_only_record_is_partial(capsys):
@@ -304,3 +333,51 @@ def test_weight_only_record_is_partial(capsys):
     output = capsys.readouterr().out
     assert "2026-12-15: partial" in output
     assert "present_fields=weight_kg" in output
+
+
+def test_zero_values_are_present_and_diagnostics_do_not_log_values(capsys):
+    pipeline = make_pipeline([{"id": "2026-12-15", "steps": 0, "weight": 98765.4321}])
+    pipeline.sync_daily_wellness(date(2026, 12, 15), date(2026, 12, 15))
+    output = capsys.readouterr().out
+    assert "present_fields=weight_kg,steps" in output
+    assert "98765.4321" not in output
+    assert pipeline.db_conn.state[date(2026, 12, 15)][:2] == (98765.4321, 0)
+
+
+def test_bad_response_and_duplicate_dates_fail_without_syncing(capsys):
+    day = date(2026, 12, 15)
+    pipeline = make_pipeline({"unexpected": "response"})
+    with pytest.raises(ValueError, match="invalid wellness list"):
+        pipeline.sync_daily_wellness(day, day)
+    assert "Requesting daily wellness range 2026-12-15 to 2026-12-15" in capsys.readouterr().out
+    pipeline.icu_client._get = lambda *_args, **_kwargs: [{"id": str(day)}, {"id": str(day)}]
+    with pytest.raises(ValueError, match="duplicate wellness date"):
+        pipeline.sync_daily_wellness(day, day)
+    assert pipeline.db_conn.state == {}
+    assert pipeline.db_conn.commits == 0
+
+
+def test_invalid_records_are_counted_without_logging_payload(capsys):
+    day = date(2026, 12, 15)
+    pipeline = make_pipeline([None, {"id": "secret-value"}])
+    assert pipeline.sync_daily_wellness(day, day) == 0
+    output = capsys.readouterr().out
+    assert "invalid=2" in output
+    assert "2026-12-15: missing; present_fields=none" in output
+    assert "secret-value" not in output
+
+
+def test_failed_commit_does_not_log_success(capsys):
+    day = date(2026, 12, 15)
+    pipeline = make_pipeline([{"id": str(day), "steps": 500}])
+
+    def fail_commit():
+        raise RuntimeError("commit failed")
+
+    pipeline.db_conn.commit = fail_commit
+    with pytest.raises(RuntimeError, match="commit failed"):
+        pipeline.sync_daily_wellness(day, day)
+    output = capsys.readouterr().out
+    assert "Requesting daily wellness range" in output
+    assert "metrics=changed" not in output
+    assert "synced=" not in output

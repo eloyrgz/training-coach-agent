@@ -290,6 +290,32 @@ to backfill wellness history and calories for recent activities. Feel, average h
 calories are populated for activities synced after the migration. The one-shot runner calls the local API with the current week's Monday
 as `week_start` at the Sunday cutoff.
 
+#### Wellness sync diagnostics
+
+Apply `sql/proactive_notifications.sql` on existing databases before running the updated sync.
+The worker logs the requested inclusive date range and, for each date, `missing` (no dated
+response record), `empty` (no mapped fields), `partial` (some mapped fields), or `populated`
+(all five non-weight fields present). Weight is optional; a weight-only day is partial.
+`present_fields` lists mapped field names, never values. Zero is present; null or absent
+fields do not overwrite stored values.
+
+For each returned date, `metrics=changed` means the stored metric values changed, including
+the first non-null values in a new row; an empty new row is unchanged. The summary separates
+returned/upserted, changed, unchanged, and invalid records. `synced_at` is the latest
+successful attempt for a returned date, not proof that data changed; a missing date does not
+update it. `last_metric_change_at` advances only when stored metrics change and remains null
+for empty new rows and pre-existing rows until their next change. Historical change times
+cannot be reconstructed from `synced_at`.
+
+To investigate delays, compare the requested range and per-date categories across runs: a
+missing or empty response points to upstream availability or the requested dates; a partial
+response identifies absent mapped fields, which may be optional or not yet available. Compare
+the API's documented field names with `present_fields` to investigate mapping without logging
+payloads. If a populated response is unchanged, the values may already be stored; if an
+expected change is not reflected, investigate database writes and migration state. Per-date
+results are logged only after the transaction commits. These signals do not establish the
+cause of the December 2026 delay, whose upstream responses were not captured.
+
 Activity sync reconciles omissions only after a non-empty bulk response and a successful
 per-ID lookup returning HTTP 404. Confirmed deletions are soft-deleted, excluded from activity
 and aggregate queries, and their pending notification state is closed. Later upserts reactivate
