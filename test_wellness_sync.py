@@ -2,6 +2,8 @@ import sys
 import types
 from datetime import date
 
+import pytest
+
 
 intervals_module = types.ModuleType("intervals_icu_client")
 
@@ -11,7 +13,9 @@ class IntervalsClient:
 
 
 class IntervalsAPIError(Exception):
-    pass
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 intervals_module.IntervalsClient = IntervalsClient
@@ -82,6 +86,159 @@ def make_pipeline(records):
     pipeline.icu_client = types.SimpleNamespace(_get=lambda *_args, **_kwargs: records)
     pipeline.encoder = None
     return pipeline
+
+
+class FakeActivityCursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self.rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, query, params=()):
+        if "INSERT INTO training_metrics" in query:
+            activity_id = params[0]
+            row = self.connection.activities.setdefault(activity_id, {})
+            row.update(activity_date=params[1], is_deleted=False)
+        elif "SELECT activity_id" in query and "FROM training_metrics" in query:
+            self.rows = [
+                (activity_id,)
+                for activity_id, row in self.connection.activities.items()
+                if not row.get("is_deleted", False)
+            ]
+        elif "UPDATE training_metrics" in query:
+            for activity_id in params[0]:
+                self.connection.activities[activity_id]["is_deleted"] = True
+        elif "UPDATE activity_events" in query:
+            self.connection.deleted_events.update(params[0])
+        elif "DELETE FROM pending_input" in query:
+            self.connection.deleted_pending.update(params[0])
+        elif "FROM injury_logs" in query:
+            self.rows = []
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
+class FakeActivityConnection:
+    def __init__(self, activities):
+        self.activities = activities
+        self.deleted_events = set()
+        self.deleted_pending = set()
+        self.cursor_instance = FakeActivityCursor(self)
+        self.commits = 0
+
+    def cursor(self):
+        return self.cursor_instance
+
+    def commit(self):
+        self.commits += 1
+
+
+def make_activity_pipeline(remote_activities, local_activities):
+    pipeline = TrainingDataPipeline.__new__(TrainingDataPipeline)
+    pipeline.athlete_id = "athlete"
+    pipeline.db_conn = FakeActivityConnection(local_activities)
+    pipeline.icu_client = types.SimpleNamespace(
+        get_activities=lambda **_kwargs: remote_activities,
+        get_activity=lambda _activity_id: None,
+    )
+    pipeline.encoder = None
+    pipeline.sync_daily_wellness = lambda *_args: None
+    return pipeline
+
+
+def activity(activity_id):
+    return {
+        "id": activity_id,
+        "start_date_local": date.today().isoformat(),
+        "name": f"Activity {activity_id}",
+    }
+
+
+def test_activity_sync_upserts_normal_records_without_reconciliation_lookup():
+    pipeline = make_activity_pipeline(
+        [activity("active")],
+        {"active": {"activity_date": date.today(), "is_deleted": False}},
+    )
+    looked_up = []
+    pipeline.icu_client.get_activity = lambda activity_id: looked_up.append(activity_id)
+
+    pipeline.sync_activities(days_back=1)
+
+    assert pipeline.db_conn.activities["active"]["is_deleted"] is False
+    assert looked_up == []
+
+
+def test_confirmed_activity_deletion_is_soft_and_closes_pending_notifications():
+    pipeline = make_activity_pipeline(
+        [activity("other")],
+        {"deleted": {"activity_date": date.today(), "is_deleted": False}},
+    )
+    pipeline.db_conn.deleted_events = set()
+    pipeline.db_conn.deleted_pending = set()
+
+    looked_up = []
+
+    def lookup(activity_id):
+        assert activity_id == "deleted"
+        looked_up.append(activity_id)
+        raise IntervalsAPIError("not found", status_code=404)
+
+    pipeline.icu_client.get_activity = lookup
+    pipeline.sync_activities(days_back=1)
+    pipeline.sync_activities(days_back=1)
+
+    assert pipeline.db_conn.activities["deleted"]["is_deleted"] is True
+    assert pipeline.db_conn.deleted_events == {"deleted"}
+    assert pipeline.db_conn.deleted_pending == {"deleted"}
+    assert looked_up == ["deleted"]
+
+
+def test_restored_activity_upsert_reactivates_soft_deleted_record():
+    pipeline = make_activity_pipeline(
+        [activity("restored")],
+        {"restored": {"activity_date": date.today(), "is_deleted": True}},
+    )
+
+    pipeline.sync_activities(days_back=1)
+
+    assert pipeline.db_conn.activities["restored"]["is_deleted"] is False
+
+
+def test_empty_or_failed_remote_responses_never_delete_local_records():
+    local = {"kept": {"activity_date": date.today(), "is_deleted": False}}
+    pipeline = make_activity_pipeline([], local)
+    pipeline.sync_activities(days_back=1)
+    assert pipeline.db_conn.activities["kept"]["is_deleted"] is False
+
+    pipeline.icu_client.get_activities = lambda **_kwargs: (_ for _ in ()).throw(
+        IntervalsAPIError("service unavailable", status_code=503)
+    )
+    with pytest.raises(IntervalsAPIError):
+        pipeline.sync_activities(days_back=1)
+    assert pipeline.db_conn.activities["kept"]["is_deleted"] is False
+
+
+def test_failed_per_id_lookup_aborts_deletion_reconciliation():
+    pipeline = make_activity_pipeline(
+        [activity("other")],
+        {"kept": {"activity_date": date.today(), "is_deleted": False}},
+    )
+    pipeline.icu_client.get_activity = lambda _activity_id: (_ for _ in ()).throw(
+        IntervalsAPIError("service unavailable", status_code=503)
+    )
+
+    pipeline.sync_activities(days_back=1)
+
+    assert pipeline.db_conn.activities["kept"]["is_deleted"] is False
 
 
 def test_missing_empty_partial_and_late_arriving_records(capsys):

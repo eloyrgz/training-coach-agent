@@ -84,7 +84,10 @@ class TrainingDataPipeline:
             oldest=start_date.isoformat(),
             newest=end_date.isoformat(),
         )
+        if not isinstance(activities, list):
+            raise ValueError("Intervals.icu returned an invalid activity list")
         self._store_activities(activities)
+        self._reconcile_deleted_activities(start_date, end_date, activities)
         if self.encoder is not None:
             print("Metrics synced successfully. Processing vector embeddings...")
             self._generate_pending_embeddings()
@@ -101,9 +104,13 @@ class TrainingDataPipeline:
         self.sync_daily_wellness(activity_date, activity_date)
 
     def _store_activities(self, activities):
+        for act in activities:
+            if not isinstance(act, dict) or not act.get("id") or not act.get("start_date_local"):
+                raise ValueError("Intervals.icu returned an activity without an ID or local start date")
+
         with self.db_conn.cursor() as cur:
             for act in activities:
-                activity_id = str(act.get('id'))
+                activity_id = str(act["id"])
                 act_date = act.get('start_date_local')
                 name = act.get('name')
                 act_type = act.get('type')
@@ -123,8 +130,8 @@ class TrainingDataPipeline:
                 # 1. Upsert quantitative metrics
                 upsert_query = """
                 INSERT INTO training_metrics 
-                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, is_deleted)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
                 ON CONFLICT (activity_id) DO UPDATE SET
                     activity_name = EXCLUDED.activity_name,
                     calories      = COALESCE(EXCLUDED.calories, training_metrics.calories),
@@ -134,7 +141,8 @@ class TrainingDataPipeline:
                     average_hr    = COALESCE(EXCLUDED.average_hr, training_metrics.average_hr),
                     fitness_ctl   = EXCLUDED.fitness_ctl,
                     fatigue_atl   = EXCLUDED.fatigue_atl,
-                    form_tsb      = EXCLUDED.form_tsb;
+                    form_tsb      = EXCLUDED.form_tsb,
+                    is_deleted    = false;
                 """
                 cur.execute(upsert_query, (activity_id, act_date, name, act_type, distance, duration, elevation, calories, rpe, feel, load, average_hr, ctl, atl, tsb))
                 
@@ -149,6 +157,87 @@ class TrainingDataPipeline:
                         )
             
             self.db_conn.commit()
+
+    def _reconcile_deleted_activities(self, start_date: date, end_date: date, activities):
+        """Soft-delete only IDs individually confirmed absent by Intervals.icu."""
+        if not activities:
+            print("Skipping activity deletion reconciliation for an empty remote response.")
+            return
+
+        remote_ids = set()
+        for activity in activities:
+            if not isinstance(activity, dict) or not activity.get("id"):
+                print("Skipping activity deletion reconciliation for an incomplete remote response.")
+                return
+            remote_ids.add(str(activity["id"]))
+
+        with self.db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT activity_id
+                FROM training_metrics
+                WHERE activity_date::date BETWEEN %s AND %s
+                    AND is_deleted = false;
+                """,
+                (start_date, end_date),
+            )
+            local_ids = {str(row[0]) for row in cur.fetchall()}
+
+        missing_ids = local_ids - remote_ids
+        if not missing_ids:
+            return
+
+        confirmed_deleted = []
+        recovered_activities = []
+        for activity_id in sorted(missing_ids):
+            try:
+                activity = self.icu_client.get_activity(activity_id)
+            except IntervalsAPIError as error:
+                if error.status_code == 404:
+                    confirmed_deleted.append(activity_id)
+                    continue
+                print(
+                    "Skipping activity deletion reconciliation because lookup "
+                    f"for {activity_id} failed with HTTP {error.status_code}."
+                )
+                return
+
+            if not isinstance(activity, dict) or str(activity.get("id")) != activity_id:
+                print(
+                    "Skipping activity deletion reconciliation because lookup "
+                    f"for {activity_id} returned an invalid activity."
+                )
+                return
+            recovered_activities.append(activity)
+
+        if recovered_activities:
+            self._store_activities(recovered_activities)
+
+        if confirmed_deleted:
+            with self.db_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE training_metrics
+                    SET is_deleted = true
+                    WHERE activity_id = ANY(%s) AND is_deleted = false;
+                    """,
+                    (confirmed_deleted,),
+                )
+                cur.execute(
+                    """
+                    UPDATE activity_events
+                    SET status = 'deleted', last_error = NULL, updated_at = now()
+                    WHERE activity_id = ANY(%s)
+                        AND status IN ('queued', 'processing', 'awaiting_feedback', 'failed');
+                    """,
+                    (confirmed_deleted,),
+                )
+                cur.execute(
+                    "DELETE FROM pending_input WHERE activity_id = ANY(%s);",
+                    (confirmed_deleted,),
+                )
+                self.db_conn.commit()
+            print(f"Marked {len(confirmed_deleted)} confirmed deleted activity/activities.")
         
     def sync_daily_wellness(self, start_date: date, end_date: date) -> int:
         """Upsert daily wellness records and log response and metric-change diagnostics."""
