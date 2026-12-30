@@ -53,7 +53,8 @@ def query_wellness(
 ) -> dict:
     """Query daily_wellness directly from Supabase, without LLM interpretation.
     start_date/end_date: inclusive YYYY-MM-DD dates. metrics: optional non-empty
-    list of weight_kg, steps, resting_hr, sleep_seconds, sleep_score, avg_sleep_hr
+    list of weight_kg, steps, resting_hr, sleep_seconds, sleep_score, avg_sleep_hr,
+    sleep_quality, hrv (rMSSD in ms), spo2 (percent)
     (default: all). group_by: day (default), week (Monday start), or month.
     Returns original daily records, units, overall summary and grouped statistics:
     avg, min, max and days_with_data per metric, excluding nulls but retaining zeros.

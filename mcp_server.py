@@ -11,6 +11,29 @@ server = FastMCP("Training Coach")
 
 
 @server.tool()
+def query_wellness(
+    start_date: str,
+    end_date: str,
+    metrics: Optional[list[str]] = None,
+    group_by: str = "day",
+) -> dict:
+    """Query daily wellness and null-aware summaries by day, week, or month.
+
+    Dates are inclusive YYYY-MM-DD. Metrics may include weight_kg, steps,
+    resting_hr, sleep_seconds, sleep_score, avg_sleep_hr, sleep_quality,
+    hrv (rMSSD, ms), and spo2 (percent); omitted metrics select all.
+    """
+    from coach_tools import query_wellness as wellness_tool
+
+    return wellness_tool.invoke({
+        "start_date": start_date,
+        "end_date": end_date,
+        "metrics": metrics,
+        "group_by": group_by,
+    })
+
+
+@server.tool()
 def search_running_workouts(
     query: str = "",
     workout_type: Optional[str] = None,
