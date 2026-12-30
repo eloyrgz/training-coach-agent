@@ -290,6 +290,13 @@ to backfill wellness history and calories for recent activities. Feel, average h
 calories are populated for activities synced after the migration. The one-shot runner calls the local API with the current week's Monday
 as `week_start` at the Sunday cutoff.
 
+Activity sync updates existing rows by activity ID. Omitted or null metrics leave stored
+values unchanged; zero is stored as a value. The first non-null alias is used for metrics
+with multiple API names. A supplied null activity name clears the name, as before. Form
+is recomputed when either fitness or fatigue is supplied and both values are available.
+Null metrics cannot clear stored values without a distinct upstream clearing signal. Run
+a sync over the desired historical range to refresh edited activities.
+
 #### Wellness sync diagnostics
 
 Apply `sql/proactive_notifications.sql` on existing databases before running the updated sync.

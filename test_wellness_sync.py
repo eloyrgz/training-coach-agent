@@ -1,4 +1,5 @@
 import sys
+import sqlite3
 import types
 from datetime import date
 
@@ -178,6 +179,152 @@ def activity(activity_id):
         "start_date_local": date.today().isoformat(),
         "name": f"Activity {activity_id}",
     }
+
+
+class SqliteActivityCursor:
+    def __init__(self, connection):
+        self.cursor = connection.cursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.cursor.close()
+
+    def execute(self, query, params=()):
+        self.cursor.execute(query.replace("%s", "?"), params)
+
+    def fetchone(self):
+        return self.cursor.fetchone()
+
+
+class SqliteActivityConnection:
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("""
+            CREATE TABLE training_metrics (
+                activity_id TEXT PRIMARY KEY, activity_date TEXT, activity_name TEXT,
+                activity_type TEXT, distance_meters REAL, moving_time_seconds REAL,
+                elevation_gain_meters REAL, calories REAL, rpe REAL, feel REAL,
+                icu_load REAL, average_hr REAL, fitness_ctl REAL, fatigue_atl REAL,
+                form_tsb REAL, is_deleted BOOLEAN, unrelated TEXT
+            )
+        """)
+        self.db.row_factory = sqlite3.Row
+
+    def cursor(self):
+        return SqliteActivityCursor(self.db)
+
+    def commit(self):
+        self.db.commit()
+
+
+def stored_activity(pipeline):
+    return dict(pipeline.db_conn.db.execute("SELECT * FROM training_metrics").fetchone())
+
+
+def test_activity_upsert_preserves_omitted_values_and_refreshes_edits():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    initial = {
+        **activity("123"), "type": "Run", "distance": 10000, "moving_time": 3000,
+        "total_elevation_gain": 100, "calories": 500, "icu_rpe": 7, "feel": 2,
+        "icu_training_load": 80, "average_hr": 140, "icu_ctl": 50, "icu_atl": 40,
+    }
+    pipeline._store_activities([initial])
+    pipeline.db_conn.db.execute("UPDATE training_metrics SET unrelated = 'keep'")
+
+    edited = {
+        "id": "123", "start_date_local": "2026-01-02", "type": "Ride",
+        "distance": 20000, "moving_time": 3600, "total_elevation_gain": 250,
+        "icu_ctl": 55,
+    }
+    pipeline._store_activities([edited])
+    result = stored_activity(pipeline)
+    assert tuple(result[key] for key in (
+        "activity_date", "activity_type", "distance_meters", "moving_time_seconds",
+        "elevation_gain_meters", "fitness_ctl", "fatigue_atl", "form_tsb",
+    )) == ("2026-01-02", "Ride", 20000, 3600, 250, 55, 40, 15)
+    assert tuple(result[key] for key in (
+        "activity_name", "calories", "rpe", "feel", "icu_load", "average_hr", "unrelated",
+    )) == ("Activity 123", 500, 7, 2, 80, 140, "keep")
+
+    pipeline._store_activities([edited])
+    assert stored_activity(pipeline) == result
+    assert pipeline.db_conn.db.execute("SELECT COUNT(*) FROM training_metrics").fetchone()[0] == 1
+
+
+def test_activity_upsert_distinguishes_zero_null_and_missing_aliases():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    pipeline._store_activities([{
+        **activity("123"), "distance": 100, "moving_time": 20,
+        "total_elevation_gain": 10, "icu_rpe": 7, "feel": 3,
+        "average_hr": 130, "icu_ctl": 50, "icu_atl": 40,
+    }])
+    pipeline._store_activities([{
+        **activity("123"), "distance": 0, "moving_time": 0,
+        "total_elevation_gain": 0, "icu_rpe": 0, "rpe": 8, "feel": None,
+        "average_hr": 0, "average_heartrate": 150, "icu_ctl": 0,
+    }])
+    result = stored_activity(pipeline)
+    assert tuple(result[key] for key in (
+        "distance_meters", "moving_time_seconds", "elevation_gain_meters", "rpe",
+        "feel", "average_hr", "fitness_ctl", "fatigue_atl", "form_tsb",
+    )) == (0, 0, 0, 0, 3, 0, 0, 40, -40)
+
+    pipeline._store_activities([{
+        **activity("123"), "name": None, "icu_rpe": None, "icu_atl": None,
+        "distance": None,
+    }])
+    result = stored_activity(pipeline)
+    assert result["activity_name"] is None
+    assert result["rpe"] == 0
+    assert result["fatigue_atl"] == 40
+    assert result["form_tsb"] == -40
+    assert result["distance_meters"] == 0
+
+    pipeline._store_activities([{
+        **activity("123"), "icu_rpe": None, "rpe": 5,
+        "average_hr": None, "average_heartrate": 120,
+    }])
+    result = stored_activity(pipeline)
+    assert result["rpe"] == 5
+    assert result["average_hr"] == 120
+
+
+def test_activity_insert_does_not_invent_missing_metrics():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    pipeline._store_activities([activity("123")])
+    result = stored_activity(pipeline)
+    assert result["distance_meters"] is None
+    assert result["moving_time_seconds"] is None
+    assert result["elevation_gain_meters"] is None
+
+
+def test_activity_upsert_preserves_null_metrics_and_form_without_both_inputs():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    pipeline._store_activities([{
+        **activity("123"), "type": "Run", "distance": 100, "moving_time": 50,
+        "total_elevation_gain": 10, "calories": 20, "icu_rpe": 7, "feel": 2,
+        "icu_training_load": 30, "average_hr": 130, "icu_ctl": 40,
+    }])
+    pipeline.db_conn.db.execute("UPDATE training_metrics SET form_tsb = 8")
+    pipeline._store_activities([{
+        **activity("123"), "type": None, "distance": None, "moving_time": None,
+        "total_elevation_gain": None, "calories": None, "icu_rpe": None,
+        "feel": None, "icu_training_load": None, "average_hr": None, "icu_ctl": 45,
+    }])
+    result = stored_activity(pipeline)
+    assert tuple(result[key] for key in (
+        "activity_type", "distance_meters", "moving_time_seconds", "elevation_gain_meters",
+        "calories", "rpe", "feel", "icu_load", "average_hr", "fitness_ctl", "form_tsb",
+    )) == ("Run", 100, 50, 10, 20, 7, 2, 30, 130, 45, 8)
+
+    pipeline._store_activities([{**activity("123"), "icu_atl": 35}])
+    assert stored_activity(pipeline)["form_tsb"] == 10
 
 
 def test_activity_sync_upserts_normal_records_without_reconciliation_lookup():

@@ -104,43 +104,66 @@ class TrainingDataPipeline:
             if not isinstance(act, dict) or not act.get("id") or not act.get("start_date_local"):
                 raise ValueError("Intervals.icu returned an activity without an ID or local start date")
 
+        def aliased_value(activity, *keys):
+            return next((activity[key] for key in keys if activity.get(key) is not None), None)
+
         with self.db_conn.cursor() as cur:
             for act in activities:
                 activity_id = str(act["id"])
                 act_date = act.get('start_date_local')
                 name = act.get('name')
                 act_type = act.get('type')
-                distance = act.get('distance', 0.0)
-                duration = act.get('moving_time', 0)
-                elevation = act.get('total_elevation_gain', 0.0)
-                rpe = act.get('icu_rpe') or act.get('rpe')
+                distance = act.get('distance')
+                duration = act.get('moving_time')
+                elevation = act.get('total_elevation_gain')
+                rpe = aliased_value(act, 'icu_rpe', 'rpe')
                 feel = act.get('feel')
-                average_hr = act.get('average_hr') or act.get('average_heartrate')
+                average_hr = aliased_value(act, 'average_hr', 'average_heartrate')
                 load = act.get('icu_training_load')
                 calories = act.get('calories')
-                ctl = act.get('icu_ctl') or act.get('ctl')
-                atl = act.get('icu_atl') or act.get('atl')
+                ctl = aliased_value(act, 'icu_ctl', 'ctl')
+                atl = aliased_value(act, 'icu_atl', 'atl')
                 # TSB is not returned by the API — compute it from CTL and ATL
                 tsb = round(ctl - atl, 6) if (ctl is not None and atl is not None) else None
 
+                has_ctl = ctl is not None
+                has_atl = atl is not None
                 # 1. Upsert quantitative metrics
                 upsert_query = """
                 INSERT INTO training_metrics 
                 (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, is_deleted)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
                 ON CONFLICT (activity_id) DO UPDATE SET
-                    activity_name = EXCLUDED.activity_name,
-                    calories      = COALESCE(EXCLUDED.calories, training_metrics.calories),
-                    rpe           = COALESCE(EXCLUDED.rpe, training_metrics.rpe),
-                    feel          = COALESCE(EXCLUDED.feel, training_metrics.feel),
-                    icu_load      = COALESCE(EXCLUDED.icu_load, training_metrics.icu_load),
-                    average_hr    = COALESCE(EXCLUDED.average_hr, training_metrics.average_hr),
-                    fitness_ctl   = EXCLUDED.fitness_ctl,
-                    fatigue_atl   = EXCLUDED.fatigue_atl,
-                    form_tsb      = EXCLUDED.form_tsb,
+                    activity_date = EXCLUDED.activity_date,
+                    activity_name = CASE WHEN %s THEN EXCLUDED.activity_name ELSE training_metrics.activity_name END,
+                    activity_type = CASE WHEN %s THEN EXCLUDED.activity_type ELSE training_metrics.activity_type END,
+                    distance_meters = CASE WHEN %s THEN EXCLUDED.distance_meters ELSE training_metrics.distance_meters END,
+                    moving_time_seconds = CASE WHEN %s THEN EXCLUDED.moving_time_seconds ELSE training_metrics.moving_time_seconds END,
+                    elevation_gain_meters = CASE WHEN %s THEN EXCLUDED.elevation_gain_meters ELSE training_metrics.elevation_gain_meters END,
+                    calories      = CASE WHEN %s THEN EXCLUDED.calories ELSE training_metrics.calories END,
+                    rpe           = CASE WHEN %s THEN EXCLUDED.rpe ELSE training_metrics.rpe END,
+                    feel          = CASE WHEN %s THEN EXCLUDED.feel ELSE training_metrics.feel END,
+                    icu_load      = CASE WHEN %s THEN EXCLUDED.icu_load ELSE training_metrics.icu_load END,
+                    average_hr    = CASE WHEN %s THEN EXCLUDED.average_hr ELSE training_metrics.average_hr END,
+                    fitness_ctl   = CASE WHEN %s THEN EXCLUDED.fitness_ctl ELSE training_metrics.fitness_ctl END,
+                    fatigue_atl   = CASE WHEN %s THEN EXCLUDED.fatigue_atl ELSE training_metrics.fatigue_atl END,
+                    form_tsb      = CASE WHEN (%s OR %s)
+                        AND (CASE WHEN %s THEN EXCLUDED.fitness_ctl ELSE training_metrics.fitness_ctl END) IS NOT NULL
+                        AND (CASE WHEN %s THEN EXCLUDED.fatigue_atl ELSE training_metrics.fatigue_atl END) IS NOT NULL
+                        THEN ROUND(CAST(
+                        (CASE WHEN %s THEN EXCLUDED.fitness_ctl ELSE training_metrics.fitness_ctl END) -
+                        (CASE WHEN %s THEN EXCLUDED.fatigue_atl ELSE training_metrics.fatigue_atl END) AS NUMERIC), 6)
+                        ELSE training_metrics.form_tsb END,
                     is_deleted    = false;
                 """
-                cur.execute(upsert_query, (activity_id, act_date, name, act_type, distance, duration, elevation, calories, rpe, feel, load, average_hr, ctl, atl, tsb))
+                cur.execute(upsert_query, (
+                    activity_id, act_date, name, act_type, distance, duration, elevation,
+                    calories, rpe, feel, load, average_hr, ctl, atl, tsb,
+                    'name' in act, act_type is not None, distance is not None, duration is not None,
+                    elevation is not None, calories is not None, rpe is not None, feel is not None,
+                    load is not None, average_hr is not None,
+                    has_ctl, has_atl, has_ctl, has_atl, has_ctl, has_atl, has_ctl, has_atl,
+                ))
                 
                 # 2. Extract subjective logs for context
                 notes = act.get('developer_text') or act.get('description')
