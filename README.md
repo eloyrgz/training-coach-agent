@@ -189,6 +189,35 @@ Intervals.icu with the library's structured steps, duration and description.
 Missing or ambiguous matches are not scheduled. Repeating the same workout/date
 updates the same calendar entry rather than adding a duplicate.
 
+### Compare Planned and Recorded Workouts
+
+`compare_planned_vs_actual(target_date)` retains the `date`, `planned`,
+`actual`, and applicable `delta` summaries and adds `step_comparison`. It
+selects an activity only when exactly one recorded activity matches the
+single planned workout's type; otherwise it reports the ambiguity instead of
+guessing or producing a delta for the wrong activity.
+
+For a structured `workout_doc`, nested repeats are expanded in order. The
+heuristic alignment uses duration and, when available, heart-rate zone
+boundaries and interval-average heart rate, not Intervals.icu's `WORK` label.
+It can assign consecutive intervals to one step. Each step reports the
+expected and actual duration in seconds, original objective, observed metric,
+zero-based `segment_indices` and their original `segments`, `match_status`
+(`matched`, `missing`, or `ambiguous`), alternative indices (null means a possible missing
+step), and evaluation uncertainty. `extra_segments` contains unassigned
+intervals with their own `extra` or `ambiguous` status. An alignment is an
+estimate, not proof of compliance; no pass/fail threshold is assumed.
+
+Heart-rate zone boundaries come from the activity's `icu_hr_zones` upper
+limits; the first zone starts at 0 bpm. Boundaries are lower-inclusive and
+upper-exclusive. Time in zone is calculated only from indexed heart-rate
+streams with at least 90% duration coverage from sample gaps no greater than
+five seconds; interval averages alone cannot establish time in zone. A
+pace objective reports observed speed in m/s, and a power objective reports
+watts when available. Missing structures, unsupported targets, missing zone
+boundaries, incomplete streams, and upstream errors remain explicit rather
+than being treated as success.
+
 ---
 
 ## 🚀 Running the Services
