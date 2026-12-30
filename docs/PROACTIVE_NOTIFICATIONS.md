@@ -32,6 +32,14 @@ The webhook receiver is a separate FastAPI app. It does not expose the coach's c
 7. Visit `https://intervals-webhook.err-hass.duckdns.org/oauth/start`, approve `ACTIVITY:READ`, and copy the athlete ID shown by the success page into `INTERVALS_WEBHOOK_ATHLETE_ID`.
 8. Restart the webhook receiver after changing its environment.
 
+The proxy preserves `$http_host` and advertises `X-Forwarded-Port 443`.
+If migrating from a nonstandard port, remove any old
+`INTERVALS_OAUTH_REDIRECT_URI` override or set it to the exact callback above.
+Both authorization and token exchange use this setting; when unset it defaults
+to that callback. Update the app's registered callback and webhook destination
+separately, restart the receiver, and start a fresh OAuth flow.
+For a different external mapping, adjust the forwarded port and URLs together.
+
 The callback validates a random, single-use `state` value that expires after five minutes. State is held in process memory, so run exactly one Uvicorn worker and restart the flow if the service restarts before the callback. It exchanges the authorization code server-side, validates the granted scope, displays only the athlete ID, and discards the returned access token. The OAuth callback is excluded from NGINX access logging, and the webhook service runs Uvicorn with access logging disabled so query codes and payload secrets are not logged.
 
 The personal API-key identity (`INTERVALS_ATHLETE_ID`) can differ from the OAuth athlete ID in webhook payloads. The receiver prefers `INTERVALS_WEBHOOK_ATHLETE_ID` and falls back to `INTERVALS_ATHLETE_ID` only when the override is unset.
@@ -47,6 +55,7 @@ Keep these values in `training-coach-agent/.env`; do not paste secrets into chat
 | `INTERVALS_WEBHOOK_SECRET` | Shared secret configured in Intervals.icu's app webhook settings; sent in the JSON body |
 | `INTERVALS_OAUTH_CLIENT_ID` | Approved Intervals.icu OAuth app client ID |
 | `INTERVALS_OAUTH_CLIENT_SECRET` | OAuth app secret used only for server-side code exchange |
+| `INTERVALS_OAUTH_REDIRECT_URI` | Exact registered public callback, including any non-default external port; defaults to the callback above |
 | `INTERVALS_WEBHOOK_ATHLETE_ID` | Athlete ID returned by OAuth; used to filter webhook events |
 | `INTERVALS_ATHLETE_ID` | Personal API-key athlete ID used by the sync/polling client and webhook fallback |
 | `INTERVALS_API_KEY` | Personal API key for the existing sync and activity writeback client |
@@ -118,7 +127,8 @@ and next-week suggestions, plus a plain-text alternative. The sync fetches daily
 records from Intervals.icu (`id`, `weight`, `steps`, `restingHR`, `sleepSecs`, `sleepScore`,
 `avgSleepingHR`) into `daily_wellness`. The email shows sleep metrics per day and email-safe
 daily charts; missing values display as unavailable. Run `python sync_pipeline.py --days 90`
-to backfill recent activity and wellness records. The week-start primary key
+to backfill recent activity and wellness records. The local embedding model is loaded only
+when workout notes are waiting for embeddings. The week-start primary key
 prevents concurrent or repeated sends; failed and abandoned claims can be retried. Resend
 receives a stable idempotency key for the week to cover a crash after provider acceptance
 but before the database records success.

@@ -153,7 +153,7 @@ def _fixed_steps_duration(steps: list) -> Optional[float]:
             total += duration * reps
         else:
             duration = step.get("duration")
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration < 0:
+            if step.get("distance") is not None or isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration < 0:
                 return None
             total += duration
     return total

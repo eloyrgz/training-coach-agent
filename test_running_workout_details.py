@@ -100,6 +100,24 @@ def test_search_id_flows_to_steady_workout_details(tools, monkeypatch):
     assert tools.get_running_workout_details in tools.PLAN_TOOLS
 
 
+@pytest.mark.parametrize("invalid_id", [None, 0, "../1", "01", True])
+def test_search_excludes_invalid_workout_ids(tools, monkeypatch, invalid_id):
+    remote = workout([], 1800, id=invalid_id, folder_id=42)
+    client = client_for(tools, monkeypatch, remote)
+    client.get_workouts = lambda: [remote]
+
+    class DB:
+        def fetchall(self, query, params):
+            return [("local-uid", "RT7", "Tempo", 30, "easy", "aerobic")]
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("INTERVALS_WORKOUT_FOLDER_ID", "42")
+    monkeypatch.setattr(tools, "_get_db", DB)
+    assert tools.search_running_workouts.invoke({}) == []
+
+
 def test_repeats_and_discrepant_duration(tools, monkeypatch):
     steps = [
         {"text": "Warm-up", "duration": 900, "hr": {"units": "hr_zone", "value": 2}},
@@ -150,6 +168,11 @@ def test_lap_press_duration_is_not_treated_as_fixed(tools, monkeypatch):
     client_for(tools, monkeypatch, workout([{"duration": 300, "until_lap_press": True}], 300))
     result = details(tools)
     assert result["fixed_steps_duration_seconds"] is None
+
+
+def test_distance_step_with_estimated_duration_is_not_fixed(tools, monkeypatch):
+    client_for(tools, monkeypatch, workout([{"distance": 400, "duration": 120}], 120))
+    assert details(tools)["fixed_steps_duration_seconds"] is None
 
 
 def test_invalid_id_and_upstream_errors(tools, monkeypatch):

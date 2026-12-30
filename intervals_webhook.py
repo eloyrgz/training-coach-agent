@@ -25,6 +25,10 @@ _OAUTH_STATE_TTL_SECONDS = 300
 _OAUTH_REDIRECT_URI = "https://intervals-webhook.err-hass.duckdns.org/oauth/callback"
 
 
+def _oauth_redirect_uri() -> str:
+    return os.getenv("INTERVALS_OAUTH_REDIRECT_URI", _OAUTH_REDIRECT_URI)
+
+
 class IntervalsActivityEvent(BaseModel):
     athlete_id: str = Field(..., min_length=1, max_length=64)
     type: str = Field(..., min_length=1, max_length=64)
@@ -125,7 +129,7 @@ def _exchange_oauth_code(code: str) -> dict[str, object]:
             "client_id": client_id,
             "client_secret": client_secret,
             "code": code,
-            "redirect_uri": _OAUTH_REDIRECT_URI,
+            "redirect_uri": _oauth_redirect_uri(),
         },
         timeout=15,
         allow_redirects=False,
@@ -181,7 +185,7 @@ def start_oauth_authorization():
     params = urlencode({
         "response_type": "code",
         "client_id": client_id,
-        "redirect_uri": _OAUTH_REDIRECT_URI,
+        "redirect_uri": _oauth_redirect_uri(),
         "scope": "ACTIVITY:READ",
         "state": state,
     })
@@ -212,7 +216,7 @@ def finish_oauth_authorization(
     athlete = token_response.get("athlete")
     athlete_id = athlete.get("id") if isinstance(athlete, dict) else None
     if (
-        "ACTIVITY:READ" not in granted_scopes
+        not {"ACTIVITY:READ", "ACTIVITY:WRITE"} & granted_scopes
         or not isinstance(athlete_id, (str, int))
         or isinstance(athlete_id, bool)
     ):

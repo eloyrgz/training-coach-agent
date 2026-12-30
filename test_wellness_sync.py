@@ -45,8 +45,10 @@ class FakeCursor:
     def __exit__(self, *_args):
         return False
 
-    def execute(self, query, params):
+    def execute(self, query, params=()):
         self.connection.clock += 1
+        if "FROM injury_logs" in query:
+            return
         if query.startswith("UPDATE daily_wellness SET synced_at"):
             self.connection.synced_at[params[0]] = self.connection.clock
             return
@@ -165,6 +167,7 @@ def make_activity_pipeline(remote_activities, local_activities):
         get_activity=lambda _activity_id: None,
     )
     pipeline.encoder = None
+    pipeline.generate_embeddings = False
     pipeline.sync_daily_wellness = lambda *_args: None
     return pipeline
 
@@ -381,3 +384,72 @@ def test_failed_commit_does_not_log_success(capsys):
     assert "Requesting daily wellness range" in output
     assert "metrics=changed" not in output
     assert "synced=" not in output
+
+
+def test_sync_does_not_load_embedding_model_without_pending_rows(capsys):
+    pipeline = TrainingDataPipeline.__new__(TrainingDataPipeline)
+    pipeline.db_conn = FakeConnection()
+    pipeline.encoder = None
+
+    pipeline._generate_pending_embeddings()
+
+    output = capsys.readouterr().out
+    assert "No pending embeddings to compute." in output
+    assert "Loading local embedding model" not in output
+
+
+def test_pipeline_construction_defers_embedding_model(monkeypatch):
+    monkeypatch.setattr("sync_pipeline.IntervalsClient", lambda **kwargs: object())
+    monkeypatch.setattr(TrainingDataPipeline, "_connect_with_fallback", lambda *args: FakeConnection())
+
+    def fail_if_loaded(name):
+        raise AssertionError("Embedding model loaded during initialization")
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=fail_if_loaded))
+    pipeline = TrainingDataPipeline("athlete", "key", "db")
+    assert pipeline.generate_embeddings is True
+    assert pipeline.encoder is None
+
+
+def test_pending_embeddings_load_model_once(monkeypatch):
+    pipeline = TrainingDataPipeline.__new__(TrainingDataPipeline)
+    pipeline.db_conn = FakeConnection()
+    pipeline.encoder = None
+    cursor = pipeline.db_conn.cursor_instance
+    cursor.fetchall = lambda: [(1, "note")]
+    updates = []
+    cursor.execute = lambda query, params=(): updates.append((query, params))
+    models = []
+
+    class Encoder:
+        def __init__(self, name):
+            models.append(name)
+
+        def encode(self, text):
+            return types.SimpleNamespace(tolist=lambda: [0.25])
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=Encoder))
+    pipeline._generate_pending_embeddings()
+    pipeline._generate_pending_embeddings()
+
+    assert models == ["all-MiniLM-L6-v2"]
+    assert [params for query, params in updates if query.startswith("UPDATE")] == [
+        ("[0.25]", 1), ("[0.25]", 1),
+    ]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("single_activity", [True, False])
+def test_sync_respects_embedding_setting(enabled, single_activity):
+    pipeline = make_activity_pipeline([activity("123")], {})
+    pipeline.generate_embeddings = enabled
+    pipeline.icu_client.get_activity = lambda _: activity("123")
+    calls = []
+    pipeline._generate_pending_embeddings = lambda: calls.append(True)
+
+    if single_activity:
+        pipeline.sync_activity("123")
+    else:
+        pipeline.sync_activities(days_back=1)
+
+    assert calls == ([True] if enabled else [])
