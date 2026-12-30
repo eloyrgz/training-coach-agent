@@ -198,6 +198,9 @@ def build_weekly_recap_email(
         sleep_text = _format_duration(wellness.get("sleep_seconds"))
         sleep_score_text = _display_number(wellness.get("sleep_score"))
         avg_sleep_hr_text = _display_number(wellness.get("avg_sleep_hr"))
+        quality_text = _display_number(wellness.get("sleep_quality"))
+        hrv_text = _display_number(wellness.get("hrv"), 1)
+        spo2_text = _display_number(wellness.get("spo2"), 1)
         activities_text = []
         for activity in by_day.get(day_key, []):
             name = str(activity.get("activity_name") or "Entrenamiento")
@@ -218,7 +221,7 @@ def build_weekly_recap_email(
 
         text_days.append(
             f"{heading}\n" + "\n".join(activities_text)
-            + f"\nSalud: pasos {steps_text} · peso {weight_text} kg · FC en reposo {resting_hr_text} bpm · sueño {sleep_text} · puntuación {sleep_score_text} · FC media durante el sueño {avg_sleep_hr_text} bpm"
+            + f"\nSalud: pasos {steps_text} · peso {weight_text} kg · FC en reposo {resting_hr_text} bpm · sueño {sleep_text} · puntuación {sleep_score_text} · FC media durante el sueño {avg_sleep_hr_text} bpm · calidad del sueño {quality_text} · HRV (rMSSD) {hrv_text} ms · SpO2 {spo2_text} %"
         )
 
     type_rows_text = []
@@ -437,6 +440,23 @@ def build_weekly_recap_email(
     latest_sleep = _format_duration(latest_sleep_record.get("sleep_seconds"))
     latest_sleep_score = _localized_number(latest_sleep_record.get("sleep_score"))
     latest_resting_hr = _localized_number(latest_hr_record.get("resting_hr"))
+    wellness_rows = []
+    for offset in range(7):
+        day = week_start + timedelta(days=offset)
+        wellness = (daily_wellness or {}).get(day.isoformat(), {})
+        values = []
+        for field, label, unit, decimals in (
+            ("sleep_quality", "Calidad del sueño", "", 0),
+            ("hrv", "HRV (rMSSD)", " ms", 1),
+            ("spo2", "SpO2", " %", 1),
+        ):
+            if wellness.get(field) is not None:
+                values.append(f"{label}: {_localized_number(wellness[field], decimals)}{unit}")
+        if values:
+            wellness_rows.append(
+                f"<tr><td colspan='2' style='padding:4px 11px;color:#c3d0d4;font-size:12px'>"
+                f"{escape(_WEEKDAYS[offset])} · {escape(' · '.join(values))}</td></tr>"
+            )
     form_number = _number(form)
     form_text = _localized_number(form_number, 1)
     if form_number is not None and form_number > 0:
@@ -487,7 +507,8 @@ def build_weekly_recap_email(
         "</tr><tr>"
         f"<td valign='top' style='padding:7px 11px 11px'><div style='color:#a6b2c3;font-size:11px'>Pulso en reposo</div><div style='padding-top:5px;color:#ffbd65;font-size:17px;font-weight:bold'>{escape(latest_resting_hr)} bpm</div></td>"
         f"<td align='right' valign='top' style='padding:7px 11px 11px'><div style='color:#a6b2c3;font-size:11px'>Forma (TSB)</div><div style='padding-top:5px;color:#55d9ad;font-size:17px;font-weight:bold'>{escape(form_text)}</div></td>"
-        "</tr><tr><td colspan='2' style='padding:0 11px 12px;color:#a6b2c3;font-size:11px;line-height:1.5'>El sueño y el pulso en reposo ayudan a contextualizar la carga semanal.</td></tr></table></td></tr>"
+        f"</tr>{''.join(wellness_rows)}<tr>"
+        "<td colspan='2' style='padding:0 11px 12px;color:#a6b2c3;font-size:11px;line-height:1.5'>El sueño y el pulso en reposo ayudan a contextualizar la carga semanal.</td></tr></table></td></tr>"
         "<tr><td style='padding:8px 16px 6px;color:#f0f3f7;font-size:15px;font-weight:bold'>Evolución de la semana</td></tr>"
         f"<tr><td style='padding:0 16px 12px'><table role='presentation' width='100%' cellspacing='0' cellpadding='0' bgcolor='#171f2b' style='border-radius:8px'>{''.join(sleep_rows)}"
         "<tr><td colspan='3' style='padding:8px;color:#9eacbf;font-size:11px'>Puntuación del sueño · escala de 0 a 100</td></tr></table></td></tr>"

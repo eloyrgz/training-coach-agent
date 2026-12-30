@@ -272,9 +272,9 @@ class TrainingDataPipeline:
         upsert_query = """
             INSERT INTO daily_wellness (
                 wellness_date, weight_kg, steps, resting_hr, sleep_seconds,
-                sleep_score, avg_sleep_hr, synced_at, last_metric_change_at
+                sleep_score, avg_sleep_hr, sleep_quality, hrv, spo2, synced_at, last_metric_change_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp(),
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp(),
                     CASE WHEN %s THEN clock_timestamp() ELSE NULL END)
             ON CONFLICT (wellness_date) DO UPDATE SET
                 weight_kg = COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
@@ -283,17 +283,24 @@ class TrainingDataPipeline:
                 sleep_seconds = COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
                 sleep_score = COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
                 avg_sleep_hr = COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr),
+                sleep_quality = COALESCE(EXCLUDED.sleep_quality, daily_wellness.sleep_quality),
+                hrv = COALESCE(EXCLUDED.hrv, daily_wellness.hrv),
+                spo2 = COALESCE(EXCLUDED.spo2, daily_wellness.spo2),
                 synced_at = clock_timestamp(),
                 last_metric_change_at = clock_timestamp()
             WHERE (daily_wellness.weight_kg, daily_wellness.steps, daily_wellness.resting_hr,
-                   daily_wellness.sleep_seconds, daily_wellness.sleep_score, daily_wellness.avg_sleep_hr)
+                   daily_wellness.sleep_seconds, daily_wellness.sleep_score, daily_wellness.avg_sleep_hr,
+                   daily_wellness.sleep_quality, daily_wellness.hrv, daily_wellness.spo2)
                 IS DISTINCT FROM
                   (COALESCE(EXCLUDED.weight_kg, daily_wellness.weight_kg),
                    COALESCE(EXCLUDED.steps, daily_wellness.steps),
                    COALESCE(EXCLUDED.resting_hr, daily_wellness.resting_hr),
                    COALESCE(EXCLUDED.sleep_seconds, daily_wellness.sleep_seconds),
                    COALESCE(EXCLUDED.sleep_score, daily_wellness.sleep_score),
-                   COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr))
+                   COALESCE(EXCLUDED.avg_sleep_hr, daily_wellness.avg_sleep_hr),
+                   COALESCE(EXCLUDED.sleep_quality, daily_wellness.sleep_quality),
+                   COALESCE(EXCLUDED.hrv, daily_wellness.hrv),
+                   COALESCE(EXCLUDED.spo2, daily_wellness.spo2))
             RETURNING last_metric_change_at IS NOT NULL;
         """
         upserted = 0
@@ -340,6 +347,9 @@ class TrainingDataPipeline:
                     record.get("sleepSecs"),
                     record.get("sleepScore"),
                     record.get("avgSleepingHR"),
+                    record.get("sleepQuality"),
+                    record.get("hrv"),
+                    record.get("spO2"),
                 )
                 field_names = (
                     "weight_kg",
@@ -348,6 +358,9 @@ class TrainingDataPipeline:
                     "sleep_seconds",
                     "sleep_score",
                     "avg_sleep_hr",
+                    "sleep_quality",
+                    "hrv",
+                    "spo2",
                 )
                 present_fields = [
                     name for name, value in zip(field_names, incoming) if value is not None

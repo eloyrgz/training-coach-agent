@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS daily_wellness (
     sleep_seconds integer,
     sleep_score numeric,
     avg_sleep_hr numeric,
+    sleep_quality integer,
+    hrv numeric,
+    spo2 numeric,
     synced_at timestamptz NOT NULL DEFAULT now(),
     last_metric_change_at timestamptz
 );
@@ -19,6 +22,9 @@ ALTER TABLE daily_wellness ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS sleep_seconds integer;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS sleep_score numeric;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS avg_sleep_hr numeric;
+ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS sleep_quality integer;
+ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS hrv numeric;
+ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS spo2 numeric;
 ALTER TABLE daily_wellness ADD COLUMN IF NOT EXISTS last_metric_change_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS activity_events (

@@ -15,6 +15,9 @@ WELLNESS_METRICS = {
     "sleep_seconds": "seconds",
     "sleep_score": "score",
     "avg_sleep_hr": "bpm",
+    "sleep_quality": "level",
+    "hrv": "ms",
+    "spo2": "%",
 }
 
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -566,7 +569,7 @@ class SupabaseAgentMemory:
         query = """
         SELECT
             wellness_date::text AS wellness_date, weight_kg, steps, resting_hr,
-            sleep_seconds, sleep_score, avg_sleep_hr
+            sleep_seconds, sleep_score, avg_sleep_hr, sleep_quality, hrv, spo2
         FROM daily_wellness
         WHERE wellness_date BETWEEN %s AND %s
         ORDER BY wellness_date;

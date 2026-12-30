@@ -153,7 +153,7 @@ notifications.
 without LLM calls or interpretation. Required dates `start_date` and `end_date`
 use `YYYY-MM-DD` and are inclusive. Optional `metrics` selects a non-empty
 list from `weight_kg`, `steps`, `resting_hr`, `sleep_seconds`, `sleep_score`,
-and `avg_sleep_hr` (all by default). `group_by` is `day` (default), `week`
+`avg_sleep_hr`, `sleep_quality`, `hrv`, and `spo2` (all by default). `group_by` is `day` (default), `week`
 (Monday start), or `month`.
 
 The result includes original daily `records`, metric `units`, an overall
@@ -164,6 +164,7 @@ are omitted, and partial weeks/months include only the requested dates.
 Invalid inputs return an error; database failures propagate rather than
 appearing as empty data. The calling model can combine this data with
 training tools for recovery comparisons.
+The same `query_wellness` tool is available to stdio MCP clients via `mcp_server.py`.
 
 ### Schedule a Running Library Workout
 
@@ -313,11 +314,42 @@ The email contains an agent-written opening and trend/suggestion sections, a com
 Intervals.icu-style weekly totals strip, a daily workout diary, sleep metrics, and email-safe
 daily charts. The strip shows duration, load, ramp, fitness, fatigue, form, calories, elevation,
 and a column for each activity type. The sync reads
-`weight`, `steps`, `restingHR`, `sleepSecs`, `sleepScore`, and `avgSleepingHR` from Intervals.icu's
+`weight`, `steps`, `restingHR`, `sleepSecs`, `sleepScore`, `avgSleepingHR`, `sleepQuality`,
+`hrv`, and `spO2` from Intervals.icu's
 daily wellness endpoint. Run `python sync_pipeline.py --days 90` after applying the migration
 to backfill wellness history and calories for recent activities. Feel, average heart rate, and
 calories are populated for activities synced after the migration. The one-shot runner calls the local API with the current week's Monday
 as `week_start` at the Sunday cutoff.
+
+Existing installations must apply `sql/suunto_wellness.sql` before deploying this version;
+new installations can use the updated `sql/proactive_notifications.sql`. Both migrations
+add nullable columns without changing existing wellness values. Intervals.icu's
+[public API schema](https://intervals.icu/api/v1/docs) defines `sleepQuality` as an
+integer and `hrv` and `spO2` as numbers. Sleep quality is an Intervals.icu level;
+[Suunto's integration](https://forum.intervals.icu/t/suunto-wellness-data-now-integrated/91204)
+maps it from sleep score. `hrv` is intended as rMSSD in milliseconds (not `hrvSDNN`);
+`spO2` is percent. Values are passed through, not inferred or converted, and availability
+depends on the source device and configuration. Intervals.icu permits other HRV inputs,
+so a field's actual meaning also depends on its source. Its schema does not specify
+whether unavailable values are omitted or null; the sync handles both as unavailable.
+On resync they preserve existing values, while explicit zero updates them.
+
+To backfill wellness only after applying the migration, call the existing date-keyed
+upsert for the desired inclusive range (this makes live API and database calls):
+
+```python
+from datetime import date
+from sync_pipeline import build_pipeline_from_env
+
+pipeline = build_pipeline_from_env(generate_embeddings=False)
+try:
+    pipeline.sync_daily_wellness(date(2026, 1, 1), date(2026, 1, 31))
+finally:
+    pipeline.close()
+```
+
+Repeating a range does not duplicate days, and absent measurements do not erase stored
+values. History can only be imported if Intervals.icu has it; a device may not report HRV.
 
 Activity sync updates existing rows by activity ID. Omitted or null metrics leave stored
 values unchanged; zero is stored as a value. The first non-null alias is used for metrics

@@ -56,14 +56,17 @@ class FakeCursor:
 
         assert "IS DISTINCT FROM" in query
         assert "RETURNING last_metric_change_at IS NOT NULL" in query
+        assert query.count("%s") == len(params)
+        for field in ("sleep_quality", "hrv", "spo2"):
+            assert f"COALESCE(EXCLUDED.{field}, daily_wellness.{field})" in query
         wellness_date = params[0]
-        incoming = params[1:7]
+        incoming = params[1:10]
         existing = self.connection.state.get(wellness_date)
         effective = tuple(
             incoming_value if incoming_value is not None else existing_value
-            for incoming_value, existing_value in zip(incoming, existing or (None,) * 6)
+            for incoming_value, existing_value in zip(incoming, existing or (None,) * 9)
         )
-        changed = effective != (existing or (None,) * 6)
+        changed = effective != (existing or (None,) * 9)
         if existing is not None and not changed:
             self.next_row = None
             return
@@ -432,7 +435,7 @@ def test_missing_empty_partial_and_late_arriving_records(capsys):
     assert "2026-12-13: missing" in output
     assert "2026-12-14: populated" in output
     assert "metrics=changed" in output
-    assert pipeline.db_conn.state[day] == (None, 5000, 52, 28000, 85, 47)
+    assert pipeline.db_conn.state[day] == (None, 5000, 52, 28000, 85, 47, None, None, None)
     assert day in pipeline.db_conn.last_metric_change_at
 
 
@@ -459,7 +462,7 @@ def test_null_values_preserve_existing_metrics_and_optional_weight(capsys):
     assert "2026-12-15: partial" in output
     assert "present_fields=steps,sleep_seconds,sleep_score,avg_sleep_hr" in output
     assert "metrics=unchanged" in output
-    assert pipeline.db_conn.state[day] == (None, 100, 50, 28000, 85, 47)
+    assert pipeline.db_conn.state[day] == (None, 100, 50, 28000, 85, 47, None, None, None)
     assert pipeline.db_conn.last_metric_change_at[day] == first_change
     assert pipeline.db_conn.synced_at[day] > first_sync
 
@@ -492,6 +495,122 @@ def test_zero_values_are_present_and_diagnostics_do_not_log_values(capsys):
     assert "present_fields=weight_kg,steps" in output
     assert "98765.4321" not in output
     assert pipeline.db_conn.state[date(2026, 12, 15)][:2] == (98765.4321, 0)
+
+
+def test_suunto_metrics_sync_null_zero_and_repeat(capsys):
+    day = date(2026, 12, 15)
+    pipeline = make_pipeline([{
+        "id": str(day), "sleepQuality": 2, "hrv": 42.5, "spO2": 97.2,
+    }])
+    assert pipeline.sync_daily_wellness(day, day) == 1
+    assert pipeline.db_conn.state[day][6:] == (2, 42.5, 97.2)
+    first_change = pipeline.db_conn.last_metric_change_at[day]
+    pipeline.icu_client._get = lambda *_args, **_kwargs: [{
+        "id": str(day), "sleepQuality": None, "spO2": None,
+    }]
+    pipeline.sync_daily_wellness(day, day)
+    assert pipeline.db_conn.state[day][6:] == (2, 42.5, 97.2)
+    assert pipeline.db_conn.last_metric_change_at[day] == first_change
+    pipeline.icu_client._get = lambda *_args, **_kwargs: [{
+        "id": str(day), "sleepQuality": 0, "hrv": 0, "spO2": 0,
+    }]
+    pipeline.sync_daily_wellness(day, day)
+    change = pipeline.db_conn.last_metric_change_at[day]
+    pipeline.sync_daily_wellness(day, day)
+    assert pipeline.db_conn.state[day][6:] == (0, 0, 0)
+    assert pipeline.db_conn.last_metric_change_at[day] == change
+    assert len(pipeline.db_conn.state) == 1
+    assert "present_fields=sleep_quality,hrv,spo2" in capsys.readouterr().out
+    missing_day = date(2026, 12, 16)
+    pipeline.icu_client._get = lambda *_args, **_kwargs: [{"id": str(missing_day), "hrv": None}]
+    pipeline.sync_daily_wellness(missing_day, missing_day)
+    assert pipeline.db_conn.state[missing_day][6:] == (None, None, None)
+
+
+@pytest.mark.parametrize("group_by,expected_groups", [
+    ("day", 3), ("week", 2), ("month", 2),
+])
+def test_query_wellness_new_metrics_and_null_aware_aggregates(monkeypatch, group_by, expected_groups):
+    from decimal import Decimal
+
+    extras = types.ModuleType("psycopg2.extras")
+    extras.RealDictCursor = object
+    monkeypatch.setitem(sys.modules, "psycopg2.extras", extras)
+    from agent_memory import SupabaseAgentMemory
+
+    memory = SupabaseAgentMemory.__new__(SupabaseAgentMemory)
+    rows = {
+        "2026-01-31": {"sleep_quality": 2, "hrv": Decimal("42.5"), "spo2": None, "steps": 500},
+        "2026-02-01": {"sleep_quality": 0, "hrv": None, "spo2": Decimal("97.5"), "steps": 0},
+        "2026-02-02": {"sleep_quality": None, "hrv": Decimal("0"), "spo2": None, "steps": None},
+    }
+    monkeypatch.setattr(memory, "_fetch_daily_wellness", lambda *_args: rows)
+    result = memory.query_wellness("2026-01-31", "2026-02-02", ["sleep_quality", "hrv", "spo2", "steps"], group_by)
+    assert result["units"] == {"sleep_quality": "level", "hrv": "ms", "spo2": "%", "steps": "steps"}
+    assert result["records"][0]["hrv"] == 42.5
+    assert result["records"][1]["sleep_quality"] == 0
+    assert result["summary"]["hrv"] == {"avg": 21.25, "min": 0.0, "max": 42.5, "days_with_data": 2}
+    assert result["summary"]["spo2"] == {"avg": 97.5, "min": 97.5, "max": 97.5, "days_with_data": 1}
+    assert result["summary"]["steps"]["avg"] == 250
+    assert len(result["groups"]) == expected_groups
+    empty_group = result["groups"][0 if group_by == "month" else -1]["metrics"]["spo2"]
+    assert empty_group["days_with_data"] == 0
+    assert empty_group["avg"] is None
+    for row in rows.values():
+        row.update(weight_kg=None, resting_hr=None, sleep_seconds=None, sleep_score=None, avg_sleep_hr=None)
+    all_metrics = memory.query_wellness("2026-01-31", "2026-02-02")
+    assert all_metrics["records"][0]["steps"] == 500
+    assert all_metrics["records"][0]["sleep_seconds"] is None
+    assert all_metrics["records"][0]["sleep_quality"] == 2
+
+
+def test_weekly_recap_displays_new_metrics_without_fabricating_values():
+    from weekly_recap_email import build_weekly_recap_email, summarize_activities
+
+    start = date(2026, 12, 14)
+    html, text = build_weekly_recap_email(start, date(2026, 12, 20), [], summarize_activities([]), {}, {
+        "2026-12-14": {"sleep_quality": 0, "hrv": 42.5, "spo2": None},
+        "2026-12-15": {"spo2": 97.5},
+    })
+    assert "calidad del sueño 0 · HRV (rMSSD) 42.5 ms · SpO2 — %" in text
+    assert "Lunes · Calidad del sueño: 0 · HRV (rMSSD): 42,5 ms" in html
+    assert "Martes · SpO2: 97,5 %" in html
+    assert "Lunes · SpO2" not in html
+
+
+def test_mcp_query_wellness_registers_and_forwards(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    class FakeMCP:
+        def __init__(self, _name):
+            self.tools = {}
+
+        def tool(self):
+            def register(func):
+                self.tools[func.__name__] = func
+                return func
+            return register
+
+    fastmcp = types.ModuleType("mcp.server.fastmcp")
+    fastmcp.FastMCP = FakeMCP
+    monkeypatch.setitem(sys.modules, "mcp", types.ModuleType("mcp"))
+    monkeypatch.setitem(sys.modules, "mcp.server", types.ModuleType("mcp.server"))
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fastmcp)
+    monkeypatch.setitem(sys.modules, "plan_tools", types.ModuleType("plan_tools"))
+    forwarded = []
+    coach = types.ModuleType("coach_tools")
+    coach.query_wellness = types.SimpleNamespace(invoke=lambda args: forwarded.append(args) or {"records": []})
+    monkeypatch.setitem(sys.modules, "coach_tools", coach)
+    spec = importlib.util.spec_from_file_location("wellness_mcp_test", Path(__file__).with_name("mcp_server.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.server.tools["query_wellness"]("2026-01-01", "2026-01-31", ["hrv", "spo2"], "week") == {"records": []}
+    assert forwarded == [{
+        "start_date": "2026-01-01", "end_date": "2026-01-31",
+        "metrics": ["hrv", "spo2"], "group_by": "week",
+    }]
+    assert {"search_running_workouts", "get_running_workout_details"} <= module.server.tools.keys()
 
 
 def test_bad_response_and_duplicate_dates_fail_without_syncing(capsys):

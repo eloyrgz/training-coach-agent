@@ -125,7 +125,9 @@ The API accepts the current week only on Sunday from 21:00 onward. It creates an
 with an agent-written summary, per-type totals, a daily activity diary, recent load trends,
 and next-week suggestions, plus a plain-text alternative. The sync fetches daily wellness
 records from Intervals.icu (`id`, `weight`, `steps`, `restingHR`, `sleepSecs`, `sleepScore`,
-`avgSleepingHR`) into `daily_wellness`. The email shows sleep metrics per day and email-safe
+`avgSleepingHR`, `sleepQuality`, `hrv`, `spO2`) into `daily_wellness`. Apply
+`sql/suunto_wellness.sql` to existing installations before syncing the new fields.
+The email shows sleep metrics per day and email-safe
 daily charts; missing values display as unavailable. Run `python sync_pipeline.py --days 90`
 to backfill recent activity and wellness records. The local embedding model is loaded only
 when workout notes are waiting for embeddings. The week-start primary key
