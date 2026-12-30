@@ -4,8 +4,9 @@ from langchain_core.tools import tool
 from dotenv import load_dotenv
 
 from agent_memory import SupabaseAgentMemory
-from activity_analysis import fetch_activity_data, is_valid_activity_id, summarize_activity
+from activity_analysis import STREAM_TYPES, fetch_activity_data, is_valid_activity_id, summarize_activity
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
+from workout_comparison import compare_steps
 
 load_dotenv(override=True)
 
@@ -241,17 +242,6 @@ def delete_scheduled_workout(target_date: str, event_name: str) -> dict:
     }
 
 
-def _fetch_planned(target_date: str) -> list:
-    """Internal helper: fetch Intervals.icu planned events for a single date."""
-    client = IntervalsClient.from_env()
-    if not client:
-        return []
-    try:
-        return client.get_events(oldest=target_date, newest=target_date)
-    except IntervalsAPIError:
-        return []
-
-
 def save_activity_rpe(activity_id: str, rpe: int, client=None) -> dict:
     """Save RPE to Intervals.icu and local storage for one exact activity ID."""
     if not 1 <= rpe <= 10:
@@ -355,12 +345,22 @@ def compare_planned_vs_actual(target_date: Optional[str] = None) -> dict:
     Compare the PLANNED workout against the ACTUAL activity logged for a given date.
     Use for: 'cómo fue vs el plan', 'cumplí el entrenamiento', 'planned vs actual', 'hice lo que tocaba'.
     target_date: YYYY-MM-DD (defaults to today).
-    Returns side-by-side planned and actual metrics: distance, duration, load, RPE, and compliance summary.
+    Returns the existing summaries and, when a unique activity can be identified,
+    a heuristic ordered step comparison with explicit uncertainty. Segment indices
+    are zero-based. Zone time is reported only with sufficient stream coverage;
+    no pass/fail compliance threshold is assumed.
     """
     target = target_date or date.today().isoformat()
 
     # --- Planned ---
-    events = _fetch_planned(target)
+    client = IntervalsClient.from_env()
+    if not client:
+        return {"error": "Missing INTERVALS_ATHLETE_ID or INTERVALS_API_KEY."}
+    try:
+        events = client.get_events(oldest=target, newest=target)
+    except IntervalsAPIError as error:
+        return {"error": f"Failed to fetch planned workouts: {error}"}
+    planned_events = [ev for ev in events if ev.get("category") == "WORKOUT" or ev.get("type")]
     planned_list = [
         {
             "name": ev.get("name"),
@@ -369,7 +369,7 @@ def compare_planned_vs_actual(target_date: Optional[str] = None) -> dict:
             "planned_duration_s": ev.get("moving_time"),
             "description": ev.get("description") or ev.get("athlete_comment"),
         }
-        for ev in events if ev.get("category") == "WORKOUT" or ev.get("type")
+        for ev in planned_events
     ]
 
     # --- Actual ---
@@ -390,11 +390,34 @@ def compare_planned_vs_actual(target_date: Optional[str] = None) -> dict:
     if not planned_list and not actual_summary:
         return {"message": f"No planned or actual workouts found for {target}."}
 
-    # --- Compliance deltas (first planned vs first matching actual) ---
     comparison = {"date": target, "planned": planned_list, "actual": actual_summary}
-    if planned_list and actual_summary:
+    if len(planned_list) != 1 or not actual_summary:
+        comparison["step_comparison"] = {
+            "status": "unavailable",
+            "reason": "A single planned workout and a recorded activity are required.",
+        }
+        return comparison
+
+    candidates = memory.get_activity_ids_for_date(target)
+    plan_type = (planned_list[0].get("type") or "").casefold()
+    if plan_type:
+        candidates = [a for a in candidates if (a.get("activity_type") or "").casefold() == plan_type]
+    if len(candidates) != 1:
+        comparison["step_comparison"] = {
+            "status": "ambiguous" if len(candidates) > 1 else "unavailable",
+            "reason": "No unique recorded activity matches the planned workout type.",
+            "candidate_activities": candidates,
+        }
+        return comparison
+
+    candidate = candidates[0]
+    summary_matches = [
+        a for a in actual_summary
+        if a["name"] == candidate.get("activity_name") and a["type"] == candidate.get("activity_type")
+    ]
+    if len(summary_matches) == 1:
         p = planned_list[0]
-        a = actual_summary[0]
+        a = summary_matches[0]
         pd_ = p.get("planned_distance_m")
         ad_ = a.get("actual_distance_m")
         pt_ = p.get("planned_duration_s")
@@ -405,7 +428,17 @@ def compare_planned_vs_actual(target_date: Optional[str] = None) -> dict:
             "duration_s": round(at_ - pt_, 0) if pt_ and at_ else None,
             "duration_pct": round((at_ / pt_ - 1) * 100, 1) if pt_ and at_ else None,
         }
-
+    activity_id = str(candidate.get("activity_id") or "")
+    if not is_valid_activity_id(activity_id):
+        comparison["step_comparison"] = {"status": "unavailable", "reason": "The selected activity has an invalid ID."}
+        return comparison
+    try:
+        detail, streams, intervals = fetch_activity_data(client, activity_id, STREAM_TYPES + ["watts"])
+    except IntervalsAPIError as error:
+        comparison["step_comparison"] = {"status": "unavailable", "reason": f"Failed to fetch activity data: {error}"}
+        return comparison
+    comparison["step_comparison"] = compare_steps(planned_events[0].get("workout_doc"), intervals, streams, detail)
+    comparison["step_comparison"]["activity_id"] = activity_id
     return comparison
 
 

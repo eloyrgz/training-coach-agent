@@ -17,10 +17,10 @@ def is_valid_activity_id(activity_id: str) -> bool:
     return bool(_ACTIVITY_ID_RE.match(activity_id or ""))
 
 
-def fetch_activity_data(client: IntervalsClient, activity_id: str) -> tuple[dict, dict, dict]:
+def fetch_activity_data(client: IntervalsClient, activity_id: str, stream_types=None) -> tuple[dict, dict, dict]:
     """Return (detail, streams_by_type, intervals) for one activity."""
     detail = client.get_activity(activity_id)
-    raw_streams = client.get_activity_streams(activity_id, STREAM_TYPES)
+    raw_streams = client.get_activity_streams(activity_id, stream_types if stream_types is not None else STREAM_TYPES)
     intervals = client.get_activity_intervals(activity_id)
     streams = {s.get("type"): s.get("data") or [] for s in raw_streams or []}
     return detail or {}, streams, intervals or {}
