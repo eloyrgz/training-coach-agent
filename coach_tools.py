@@ -200,6 +200,174 @@ def get_scheduled_workouts(start_date: Optional[str] = None, end_date: Optional[
 
 
 @tool
+def review_training_schedule(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    availability: Optional[str] = None,
+    goals: Optional[str] = None,
+    sport_preferences: Optional[str] = None,
+) -> dict:
+    """Gather read-only evidence for an adaptive training-plan review.
+
+    Defaults to the next seven calendar days. Returns every planned session,
+    recorded activities (including RPE and feel), weekly load trends, wellness
+    records and relevant subjective notes without proposing or applying changes.
+    Pass user-stated availability, goals and sport preferences as separate
+    fields; these details are not stored. Review date ranges are limited to 14 days.
+    """
+    try:
+        start = date.fromisoformat(start_date) if start_date else date.today()
+        end = date.fromisoformat(end_date) if end_date else start + timedelta(days=6)
+        if start.isoformat() != (start_date or start.isoformat()):
+            raise ValueError
+        if end.isoformat() != (end_date or end.isoformat()):
+            raise ValueError
+        if end < start or (end - start).days > 13:
+            raise ValueError
+    except ValueError:
+        return {"error": "Use valid YYYY-MM-DD dates with end_date on or after start_date and a maximum 14-day range."}
+
+    client = IntervalsClient.from_env()
+    if not client:
+        return {"error": "Missing INTERVALS_ATHLETE_ID or INTERVALS_API_KEY."}
+    try:
+        events = client.get_events(oldest=start.isoformat(), newest=end.isoformat())
+    except IntervalsAPIError as error:
+        return {"error": f"Failed to fetch planned workouts: {error}"}
+    if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+        return {"error": "Intervals.icu returned an invalid calendar response; no review was generated."}
+
+    planned = [
+        {
+            "event_id": event.get("id"),
+            "date": (event.get("start_date_local") or "")[:10],
+            "name": event.get("name"),
+            "type": event.get("type"),
+            "category": event.get("category"),
+            "planned_distance_m": event.get("distance"),
+            "planned_duration_s": event.get("moving_time"),
+            "description": event.get("description") or event.get("athlete_comment"),
+            "external_id": event.get("external_id"),
+        }
+        for event in events
+        if event.get("category") == "WORKOUT" or event.get("type")
+    ]
+
+    start_week = start - timedelta(days=start.weekday())
+    wellness_start = start - timedelta(days=13)
+    activities = memory.get_activities_in_range(
+        start.isoformat(), end.isoformat(), None, 100, "date"
+    )
+    load_trend = memory.get_weekly_load_trend(start_week, end, lookback_weeks=6)
+    wellness = memory.query_wellness(
+        wellness_start.isoformat(),
+        end.isoformat(),
+        metrics=["sleep_seconds", "sleep_score", "sleep_quality", "hrv", "resting_hr"],
+        group_by="day",
+    )
+    subjective_notes = memory.get_injury_context(
+        "recent training sensations, effort, fatigue, recovery, pain or discomfort",
+        threshold=0.2,
+        limit=10,
+    )
+
+    actuals = [
+        {
+            "date": (activity.get("activity_date") or "")[:10],
+            "name": activity.get("activity_name"),
+            "type": activity.get("activity_type"),
+            "duration_s": activity.get("moving_time_seconds"),
+            "distance_m": activity.get("distance_meters"),
+            "load": activity.get("icu_load"),
+            "rpe": activity.get("rpe"),
+            "feel": activity.get("feel"),
+            "ctl": activity.get("fitness_ctl"),
+            "atl": activity.get("fatigue_atl"),
+            "tsb": activity.get("form_tsb"),
+        }
+        for activity in (activities or [])
+    ]
+
+    planned_by_day = {}
+    actual_by_day = {}
+    for item in planned:
+        planned_by_day.setdefault(item["date"], []).append(item)
+    for item in actuals:
+        actual_by_day.setdefault(item["date"], []).append(item)
+    days = sorted(set(planned_by_day) | set(actual_by_day))
+    daily_alignment = []
+    for day in days:
+        day_planned = planned_by_day.get(day, [])
+        day_actual = actual_by_day.get(day, [])
+        candidate = (
+            len(day_planned) == len(day_actual) == 1
+            and (day_planned[0].get("type") or "").casefold()
+            == (day_actual[0].get("type") or "").casefold()
+        )
+        daily_alignment.append({
+            "date": day,
+            "planned_count": len(day_planned),
+            "actual_count": len(day_actual),
+            "unique_same_type_match": candidate,
+            "status": (
+                "unique_candidate" if candidate else
+                "ambiguous_multiple_sessions" if len(day_planned) > 1 or len(day_actual) > 1 else
+                "different_or_missing_sport_match"
+            ),
+        })
+
+    data_gaps = []
+    if not planned:
+        data_gaps.append("No planned workouts were returned for the requested dates.")
+    if not actuals:
+        data_gaps.append("No recorded activities were returned for the requested dates.")
+    if actuals and not any(item.get("rpe") is not None for item in actuals):
+        data_gaps.append("No recorded activity has an RPE value.")
+    if actuals and not any(item.get("feel") is not None for item in actuals):
+        data_gaps.append("No recorded activity has a subjective feel value.")
+    if not wellness.get("records"):
+        data_gaps.append("No wellness records were returned for the review window or its preceding baseline.")
+    if not load_trend:
+        data_gaps.append("No weekly load trend was returned.")
+    if not subjective_notes:
+        data_gaps.append("No relevant subjective notes were returned.")
+
+    stated_context = {
+        key: value.strip()[:500] if value and value.strip() else None
+        for key, value in (
+            ("availability", availability),
+            ("goals", goals),
+            ("sport_preferences", sport_preferences),
+        )
+    }
+    return {
+        "status": "read_only_review_context",
+        "date_range": {"start": start.isoformat(), "end": end.isoformat()},
+        "planned_workouts": planned,
+        "recorded_activities": actuals,
+        "daily_alignment": daily_alignment,
+        "weekly_load_trend": load_trend,
+        "wellness_date_range": {
+            "start": wellness_start.isoformat(),
+            "end": end.isoformat(),
+        },
+        "wellness": wellness,
+        "subjective_notes": subjective_notes,
+        "data_gaps": data_gaps,
+        "athlete_context": stated_context,
+        "missing_context": [
+            key for key, value in stated_context.items() if not value
+        ],
+        "review_limits": [
+            "A unique date-and-sport match is only a candidate; compare step details only through compare_planned_vs_actual.",
+            "Multiple sessions on a date are left unmatched to avoid guessing.",
+            "No schedule changes were made. Empty source results may mean missing data.",
+            "Some activity and load accessors suppress database errors; empty history is not proof that no training occurred.",
+        ],
+    }
+
+
+@tool
 def delete_scheduled_workout(target_date: str, event_name: str) -> dict:
     """Delete one Intervals.icu calendar entry by its exact date and name.
     First list scheduled entries for that date and confirm the exact name with
@@ -526,6 +694,7 @@ ALL_TOOLS = [
     get_streak,
     add_training_note,
     get_scheduled_workouts,
+    review_training_schedule,
     delete_scheduled_workout,
     compare_planned_vs_actual,
     analyze_activity,

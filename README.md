@@ -219,6 +219,32 @@ watts when available. Missing structures, unsupported targets, missing zone
 boundaries, incomplete streams, and upstream errors remain explicit rather
 than being treated as success.
 
+### Adaptive Training-Plan Review
+
+For weekly or ad-hoc plan reviews, `review_training_schedule` gathers the
+Intervals.icu calendar, recorded activities (including RPE and feel), weekly
+load trends, the 14 days before the review start through its end for
+sleep/recovery history, and relevant dated training notes.
+It defaults to seven days from today and accepts date ranges up to 14 days.
+Availability, goals, and sport preferences can be passed separately when the
+athlete states them; these inputs are not stored. Missing context and empty
+data sources are called out rather than filled with assumptions.
+
+This review tool is read-only. The coach should present proposed changes with
+their evidence and weekly effect, and wait for explicit approval before using
+calendar-writing tools. Same-day sessions are not automatically paired when
+there is more than one planned or recorded session. A unique same-sport daily
+pair is only a candidate; use `compare_planned_vs_actual` for step-level
+comparison when useful. Semantic training-note results are relevant matches,
+not a complete log.
+
+The current tools do not provide a transactional, approval-bound way to apply
+a batch of adaptive moves, substitutions, or reductions, nor do they verify a
+multi-change schedule after writing. Those actions must not be claimed as
+automatically applied by the adaptive review; only individually supported
+calendar operations may be performed after the athlete explicitly approves
+the exact preview.
+
 ---
 
 ## 🚀 Running the Services
