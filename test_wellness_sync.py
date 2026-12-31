@@ -216,7 +216,7 @@ class SqliteActivityConnection:
                 total_elevation_loss_meters REAL, average_speed_mps REAL,
                 max_hr_bpm INTEGER, recording_device TEXT, calories REAL, rpe REAL, feel REAL,
                 icu_load REAL, average_hr REAL, fitness_ctl REAL, fatigue_atl REAL,
-                form_tsb REAL, is_deleted BOOLEAN, unrelated TEXT
+                form_tsb REAL, intervals_gear_id TEXT, is_deleted BOOLEAN, unrelated TEXT
             )
         """)
         self.db.row_factory = sqlite3.Row

@@ -182,6 +182,10 @@ class TrainingDataPipeline:
                 calories = act.get('calories')
                 ctl = aliased_value(act, 'icu_ctl', 'ctl')
                 atl = aliased_value(act, 'icu_atl', 'atl')
+                gear = act.get('gear')
+                gear_id = gear.get('id') if isinstance(gear, dict) else None
+                if not isinstance(gear_id, str) or not gear_id.strip():
+                    gear_id = None
                 # TSB is not returned by the API — compute it from CTL and ATL
                 tsb = round(ctl - atl, 6) if (ctl is not None and atl is not None) else None
 
@@ -190,8 +194,8 @@ class TrainingDataPipeline:
                 # 1. Upsert quantitative metrics
                 upsert_query = """
                 INSERT INTO training_metrics 
-                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, elapsed_time_seconds, total_elevation_loss_meters, average_speed_mps, max_hr_bpm, recording_device, is_deleted)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, elapsed_time_seconds, total_elevation_loss_meters, average_speed_mps, max_hr_bpm, recording_device, intervals_gear_id, is_deleted)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
                 ON CONFLICT (activity_id) DO UPDATE SET
                     activity_date = EXCLUDED.activity_date,
                     activity_name = CASE WHEN %s THEN EXCLUDED.activity_name ELSE training_metrics.activity_name END,
@@ -218,12 +222,13 @@ class TrainingDataPipeline:
                     average_speed_mps = CASE WHEN %s THEN EXCLUDED.average_speed_mps ELSE training_metrics.average_speed_mps END,
                     max_hr_bpm = CASE WHEN %s THEN EXCLUDED.max_hr_bpm ELSE training_metrics.max_hr_bpm END,
                     recording_device = CASE WHEN %s THEN EXCLUDED.recording_device ELSE training_metrics.recording_device END,
+                    intervals_gear_id = COALESCE(EXCLUDED.intervals_gear_id, training_metrics.intervals_gear_id),
                     is_deleted    = false;
                 """
                 cur.execute(upsert_query, (
                     activity_id, act_date, name, act_type, distance, duration, elevation,
                     calories, rpe, feel, load, average_hr, ctl, atl, tsb,
-                    elapsed_time, elevation_loss, average_speed, max_hr, recording_device,
+                    elapsed_time, elevation_loss, average_speed, max_hr, recording_device, gear_id,
                     'name' in act, act_type is not None, distance is not None, duration is not None,
                     elevation is not None, calories is not None, rpe is not None, feel is not None,
                     load is not None, average_hr is not None,

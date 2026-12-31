@@ -7,6 +7,7 @@ from threading import Lock
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from equipment_analysis import summarize_equipment
 
 WELLNESS_METRICS = {
     "weight_kg": "kg",
@@ -616,7 +617,7 @@ class SupabaseAgentMemory:
             activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, calories,
+            max_hr_bpm, recording_device, intervals_gear_id, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE is_deleted = false
@@ -640,7 +641,7 @@ class SupabaseAgentMemory:
             activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, calories,
+            max_hr_bpm, recording_device, intervals_gear_id, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
@@ -660,6 +661,176 @@ class SupabaseAgentMemory:
         except Exception as e:
             print(f"⚠️ Error fetching activities in range from Supabase: {e}")
             return []
+
+    def create_equipment(self, name, model=None, usage_type=None, intervals_gear_id=None):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Equipment name is required")
+        for value in (model, usage_type, intervals_gear_id):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError("Optional equipment fields must be non-empty text")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO sports_equipment (name, model, usage_type, intervals_gear_id)
+                   VALUES (%s, %s, %s, %s) ON CONFLICT (intervals_gear_id) DO NOTHING
+                   RETURNING id, name, model, usage_type, status, intervals_gear_id""",
+                (name.strip(), model, usage_type, intervals_gear_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Intervals gear ID already belongs to another item")
+            return dict(row)
+
+    def update_equipment(self, equipment_id, name=None, model=None, usage_type=None, intervals_gear_id=None):
+        fields = (name, model, usage_type, intervals_gear_id)
+        if all(value is None for value in fields):
+            raise ValueError("At least one equipment field is required")
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in fields):
+            raise ValueError("Equipment fields must be non-empty text")
+        with self._cursor() as cur:
+            cur.execute(
+                """UPDATE sports_equipment SET
+                   name = COALESCE(%s, name), model = COALESCE(%s, model),
+                   usage_type = COALESCE(%s, usage_type),
+                   intervals_gear_id = COALESCE(%s, intervals_gear_id)
+                   WHERE id = %s
+                   RETURNING id, name, model, usage_type, status, intervals_gear_id""",
+                (*fields, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Equipment not found")
+            return dict(row)
+
+    def set_equipment_status(self, equipment_id, status):
+        if status not in ("active", "retired"):
+            raise ValueError("Status must be active or retired")
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE sports_equipment SET status = %s WHERE id = %s RETURNING id, name, status",
+                (status, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Equipment not found")
+            return dict(row)
+
+    def assign_equipment(self, activity_id, equipment_id):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment (activity_id, equipment_id)
+                   SELECT m.activity_id, e.id FROM training_metrics m
+                   CROSS JOIN sports_equipment e
+                   WHERE m.activity_id = %s AND m.is_deleted = false AND e.id = %s
+                   ON CONFLICT (activity_id) DO UPDATE SET equipment_id = EXCLUDED.equipment_id
+                   RETURNING activity_id, equipment_id""",
+                (activity_id, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity or equipment not found")
+            return dict(row)
+
+    def clear_equipment_assignment(self, activity_id):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment (activity_id, equipment_id)
+                   SELECT activity_id, NULL FROM training_metrics
+                   WHERE activity_id = %s AND is_deleted = false
+                   ON CONFLICT (activity_id) DO UPDATE SET equipment_id = NULL
+                   RETURNING activity_id, equipment_id""",
+                (activity_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity not found")
+            return dict(row)
+
+    def save_equipment_feedback(self, activity_id, discomfort=None, location=None,
+                                context=None, terrain=None, intensity=None):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        if discomfort is not None and (type(discomfort) is not int or not 0 <= discomfort <= 10):
+            raise ValueError("Discomfort must be an integer from 0 to 10")
+        fields = (location, context, terrain, intensity)
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in fields):
+            raise ValueError("Feedback text fields must be non-empty")
+        if discomfort is None and all(value is None for value in fields):
+            raise ValueError("At least one feedback field is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment_feedback
+                   (activity_id, discomfort, location, context, terrain, intensity)
+                   SELECT activity_id, %s, %s, %s, %s, %s FROM training_metrics
+                   WHERE activity_id = %s AND is_deleted = false
+                   ON CONFLICT (activity_id) DO UPDATE SET
+                     discomfort = COALESCE(EXCLUDED.discomfort, activity_equipment_feedback.discomfort),
+                     location = COALESCE(EXCLUDED.location, activity_equipment_feedback.location),
+                     context = COALESCE(EXCLUDED.context, activity_equipment_feedback.context),
+                     terrain = COALESCE(EXCLUDED.terrain, activity_equipment_feedback.terrain),
+                     intensity = COALESCE(EXCLUDED.intensity, activity_equipment_feedback.intensity)
+                   RETURNING activity_id, discomfort, location, context, terrain, intensity""",
+                (discomfort, location, context, terrain, intensity, activity_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity not found")
+            return dict(row)
+
+    def equipment_report(self, equipment_ids=None):
+        if equipment_ids is not None and (not equipment_ids or len(equipment_ids) > 50
+                or any(type(value) is not int or value <= 0 for value in equipment_ids)):
+            raise ValueError("Provide 1 to 50 equipment IDs")
+        with self._cursor() as cur:
+            query = "SELECT id, name, model, usage_type, status, intervals_gear_id FROM sports_equipment"
+            params = ()
+            if equipment_ids is not None:
+                query += " WHERE id IN (" + ", ".join(["%s"] * len(equipment_ids)) + ")"
+                params = tuple(equipment_ids)
+            cur.execute(query + " ORDER BY id", params)
+            equipment = [dict(row) for row in cur.fetchall()]
+            if equipment_ids is not None and {row["id"] for row in equipment} != set(equipment_ids):
+                raise ValueError("Equipment not found")
+            if not equipment:
+                return summarize_equipment([], [])
+            ids = [row["id"] for row in equipment]
+            placeholders = ", ".join(["%s"] * len(ids))
+            cur.execute(
+                """SELECT e.id AS equipment_id, m.activity_id, m.activity_date, m.activity_name,
+                          m.activity_type, m.distance_meters, m.moving_time_seconds, m.rpe, m.feel,
+                          m.intervals_gear_id, f.discomfort, f.location, f.context, f.terrain, f.intensity,
+                          CASE WHEN a.activity_id IS NULL THEN 'intervals' ELSE 'manual' END AS assignment_source
+                   FROM training_metrics m
+                   LEFT JOIN activity_equipment a ON a.activity_id = m.activity_id
+                   JOIN sports_equipment e ON e.id = a.equipment_id
+                     OR (a.activity_id IS NULL AND e.intervals_gear_id = m.intervals_gear_id)
+                   LEFT JOIN activity_equipment_feedback f ON f.activity_id = m.activity_id
+                   WHERE m.is_deleted = false AND e.id IN (""" + placeholders + """)
+                   ORDER BY m.activity_date DESC, m.activity_id""",
+                tuple(ids),
+            )
+            activities = [dict(row) for row in cur.fetchall()]
+            activity_ids = [row["activity_id"] for row in activities]
+            notes = {}
+            if activity_ids:
+                placeholders = ", ".join(["%s"] * len(activity_ids))
+                cur.execute(
+                    "SELECT activity_id, original_text FROM injury_logs WHERE activity_id IN ("
+                    + placeholders + ") ORDER BY id", tuple(activity_ids),
+                )
+                for note in cur.fetchall():
+                    notes.setdefault(note["activity_id"], []).append(note["original_text"])
+            for row in activities:
+                row["notes"] = notes.get(row["activity_id"], [])
+                for key, value in row.items():
+                    if isinstance(value, Decimal):
+                        row[key] = float(value)
+                    elif isinstance(value, (date,)):
+                        row[key] = value.isoformat()
+            return summarize_equipment(equipment, activities)
 
     def get_weekly_load_trend(self, week_start: date, week_end: date, lookback_weeks: int = 5):
         """Return weekly activity volume and training-load trends through week_end."""
