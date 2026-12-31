@@ -216,7 +216,7 @@ class SqliteActivityConnection:
                 total_elevation_loss_meters REAL, average_speed_mps REAL,
                 max_hr_bpm INTEGER, recording_device TEXT, calories REAL, rpe REAL, feel REAL,
                 icu_load REAL, average_hr REAL, fitness_ctl REAL, fatigue_atl REAL,
-                form_tsb REAL, is_deleted BOOLEAN, unrelated TEXT
+                form_tsb REAL, intervals_gear_id TEXT, is_deleted BOOLEAN, unrelated TEXT
             )
         """)
         self.db.row_factory = sqlite3.Row
@@ -661,6 +661,7 @@ def test_mcp_query_wellness_registers_and_forwards(monkeypatch):
     forwarded = []
     coach = types.ModuleType("coach_tools")
     coach.query_wellness = types.SimpleNamespace(invoke=lambda args: forwarded.append(args) or {"records": []})
+    coach.memory = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "coach_tools", coach)
     spec = importlib.util.spec_from_file_location("wellness_mcp_test", Path(__file__).with_name("mcp_server.py"))
     module = importlib.util.module_from_spec(spec)
