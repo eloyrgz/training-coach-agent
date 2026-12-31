@@ -13,6 +13,28 @@ server = FastMCP("Training Coach")
 
 
 @server.tool()
+def search_notes(
+    query: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    note_type: Optional[str] = None,
+    activity_id: Optional[str] = None,
+    limit: int = 10,
+) -> dict:
+    """Search dated notes with optional inclusive dates, type and exact activity ID.
+
+    Reports semantic or literal text mode and its coverage limitations.
+    """
+    from agent_memory import SupabaseAgentMemory
+
+    memory = SupabaseAgentMemory()
+    try:
+        return memory.search_notes(query, start_date, end_date, note_type, activity_id, limit)
+    finally:
+        memory.close()
+
+
+@server.tool()
 def compare_longitudinal_performance(
     start_a: str, end_a: str, start_b: str, end_b: str, activity_type: str
 ) -> dict:

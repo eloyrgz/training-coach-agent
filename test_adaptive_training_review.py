@@ -69,6 +69,32 @@ def _install_sources(coach, monkeypatch, events, activities):
     coach.memory.get_injury_context = lambda *args, **kwargs: []
 
 
+def test_chat_note_preserves_text_and_posted_activity_reference(coach, monkeypatch):
+    seen = []
+    coach.memory.add_training_note = lambda text, day, **kwargs: (
+        seen.append((text, day, kwargs)) or {"status": "saved", "id": 7}
+    )
+    coach.memory.get_activity_ids_for_date = lambda _day: [{"activity_id": "42", "activity_name": "Run"}]
+    coach.memory.link_training_note = lambda note_id, activity_id: (
+        seen.append((note_id, activity_id)) or True
+    )
+    client = types.SimpleNamespace(post_activity_message=lambda activity_id, text: seen.append((activity_id, text)))
+    monkeypatch.setattr(coach.IntervalsClient, "from_env", lambda: client, raising=False)
+    result = coach._add_training_note("  note  ", "2026-01-01", generate_embedding=False)
+    assert result["activity_id"] == "42"
+    assert seen == [("  note  ", "2026-01-01", {"generate_embedding": False}),
+                    ("42", "  note  "), (7, "42")]
+
+
+def test_chat_note_reports_reference_failure(coach, monkeypatch):
+    coach.memory.add_training_note = lambda *_args, **_kwargs: {"status": "saved", "id": 7}
+    coach.memory.get_activity_ids_for_date = lambda _day: [{"activity_id": "42", "activity_name": "Run"}]
+    coach.memory.link_training_note = lambda *_args: False
+    monkeypatch.setattr(coach.IntervalsClient, "from_env", lambda: types.SimpleNamespace(
+        post_activity_message=lambda *_args: None), raising=False)
+    assert "local_reference_error" in coach._add_training_note("note", "2026-01-01", generate_embedding=False)
+
+
 def test_review_keeps_multiple_daily_sessions_unmatched(coach, monkeypatch):
     events = [
         {"id": 1, "start_date_local": "2026-01-06T08:00:00", "category": "WORKOUT",

@@ -145,6 +145,11 @@ PLAN_GEN_SCHEMA=plan_gen
 
 # Intervals.icu library folder: used for imports and required for individual running workouts
 INTERVALS_WORKOUT_FOLDER_ID=897374
+
+# Optional private embedding endpoint; leave unset to use literal note search
+NOTE_EMBEDDING_URL=https://your-private-fedora-host/embed
+# Same immutable model revision must be served to both search and the worker
+NOTE_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2@<40-character-commit>
 ```
 
 When the Resend settings are configured, each qualifying new activity is also
@@ -173,6 +178,80 @@ Invalid inputs return an error; database failures propagate rather than
 appearing as empty data. The calling model can combine this data with
 training tools for recovery comparisons.
 The same `query_wellness` tool is available to stdio MCP clients via `mcp_server.py`.
+
+### Note search and optional embeddings
+
+The MCP `search_notes` tool accepts a required query and optional inclusive
+`start_date`/`end_date`, `note_type`, exact `activity_id`, and `limit` (1–100).
+It returns original text, date, activity reference where available, source,
+mode and coverage limitations. Sources are `injury_logs` (including chat,
+medical and synced workout notes) and exact-activity `activity_events.note`.
+These can contain duplicates. Text mode uses a case-insensitive **literal
+substring**, not synonyms or accent folding. It works without the embedding
+index or Fedora, provided Supabase and the existing activity-event schema are
+available. Database errors are reported, not converted into empty results.
+Telegram and API sync, chat note saving, and medical-history saving do not
+load an embedding model. The standalone sync CLI retains its existing local
+embedding behavior; do not run it on the Pi if the ML stack is unavailable.
+
+Activity sync retains `developer_text` as `workout_note`, falling back to
+`description` when it is absent; when both are supplied, it also stores the
+original description as `workout_description`. An edited stored note clears
+its old legacy vector. Missing or empty upstream fields do not delete stored
+notes, so removed upstream text and older pre-existing duplicates can remain
+visible and must be reviewed separately. Exact-activity feedback remains in
+`activity_events`; it is not overwritten by sync. New chat notes posted to an
+Intervals.icu activity record that exact activity ID locally; older chat notes
+without a stored reference cannot be reliably associated retroactively.
+
+Semantic mode is **opt-in** and requires a separately deployed compatible
+embedding service and the optional `sql/note_embeddings.sql` schema. Neither
+is deployed by this change. Review the migration, permissions and existing
+schema before applying it to a staging database. The new table enables RLS
+and grants nothing to PUBLIC; restrict all grants and service access further
+as appropriate. It does not import, alter or trust old vectors. Configure
+`NOTE_EMBEDDING_MODEL` with an immutable 40-hex revision of the already
+supported `sentence-transformers/all-MiniLM-L6-v2` on both worker and MCP.
+Changing revisions creates a separate index and requires reprocessing; do not
+assume existing vectors are compatible. No model or service is installed here.
+
+The endpoint is a private POST URL that accepts
+`{"text":"...","model":"sentence-transformers/all-MiniLM-L6-v2@<revision>"}`
+and returns `{"model":"<same model and revision>","embedding":[...]}`
+with 384 finite numbers that are not all zero. HTTPS is required except for
+loopback HTTP. Protect the endpoint with private networking and authenticated
+TLS/reverse-proxy controls; never expose note text publicly. Configure both
+ends with the same model revision and ensure the service genuinely uses it:
+the returned model label is not a cryptographic attestation. Requests have a
+4.5-second overall caller deadline and 1-second connect/3-second read
+timeouts; one stuck request at most remains in flight. If the service or
+index is unavailable or incompatible, MCP falls back to text mode. No request
+starts a machine or loads a model on the Pi.
+
+With an isolated test database and a compatible already-running private service,
+inspect coverage and explicitly process one bounded batch:
+
+```bash
+python note_search.py audit
+python note_search.py process --batch-size 100
+```
+
+`audit` is read-only and reports legacy vector counts (their model and
+freshness are unknown), plus missing/stale/current entries for the configured
+revision and orphaned entries when the index is installed. The index stores
+a text snapshot and can retain it after a source is deleted; review retention
+and access controls before deployment. `process` is a one-shot operation that
+**writes embeddings**; repeat it until no rows are selected, or schedule it
+on Fedora only after reviewing the deployment. It retries pending or edited
+notes on subsequent runs, commits each successful item, and checks the source
+text before writing. Search also requires the stored snapshot to match the
+current text, so edited notes are excluded until reprocessed. A failed item
+stops that run visibly; retry after fixing the service. No live audit, backfill,
+model-quality evaluation, automatic periodic worker, Wake-on-LAN, Home
+Assistant startup flow, or MCP dashboard integration is performed here.
+Semantic results omit pending/legacy notes and report that limitation; test
+Spanish recall, latency and coverage on representative consented data before
+relying on them.
 
 ### Sports Goals
 
@@ -212,7 +291,7 @@ disagreements between available totals are flagged.
 
 For MCP clients, run `python mcp_server.py` using stdio transport. The local
 server exposes `search_running_workouts`, `get_running_workout_details`,
-`query_wellness`, `compare_longitudinal_performance`, and
+`query_wellness`, `search_notes`, `compare_longitudinal_performance`, and
 `get_operational_diagnostics`; it
 uses the same database, Intervals.icu credentials and folder configuration as
 the coach.

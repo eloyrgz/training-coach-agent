@@ -166,7 +166,7 @@ def query_wellness(
 
 @tool
 def search_training_logs(query: str) -> list:
-    """Semantic search over workout notes and injury logs. Use for subjective info: pain, feelings, injuries."""
+    """Search workout notes and injury logs for subjective information."""
     return memory.get_injury_context(query, threshold=0.2, limit=5)
 
 
@@ -233,11 +233,11 @@ def get_streak() -> dict:
 def add_training_note(note: str, note_date: Optional[str] = None) -> dict:
     """
     Save a subjective training note (pain, feelings, sensations) for a workout.
-    Saves to local DB with semantic search AND posts as a comment on the Intervals.icu activity.
+    Saves without an embedding and posts as a comment on the Intervals.icu activity.
     Use for: 'sentí dolor en la rodilla', 'me sentí muy bien', 'tuve molestias', 'añade una nota'.
     note_date: YYYY-MM-DD (defaults to today).
     """
-    return _add_training_note(note, note_date, generate_embedding=True)
+    return _add_training_note(note, note_date, generate_embedding=False)
 
 
 @tool("add_training_note")
@@ -253,6 +253,8 @@ def _add_training_note(note: str, note_date: Optional[str], *, generate_embeddin
     target_date = note_date or date.today().isoformat()
 
     local_result = memory.add_training_note(note, target_date, generate_embedding=generate_embedding)
+    if local_result.get("status") != "saved":
+        return local_result
 
     icu_result = {"intervals_icu_comment": False}
     client = IntervalsClient.from_env()
@@ -263,7 +265,10 @@ def _add_training_note(note: str, note_date: Optional[str], *, generate_embeddin
             act_id = activities[0]["activity_id"]
             try:
                 client.post_activity_message(act_id, note)
-                icu_result = {"intervals_icu_comment": True, "activity": activities[0]["activity_name"]}
+                icu_result = {"intervals_icu_comment": True, "activity": activities[0]["activity_name"],
+                              "activity_id": act_id}
+                if not memory.link_training_note(local_result["id"], act_id):
+                    icu_result["local_reference_error"] = "Could not link the saved note to its activity."
             except IntervalsAPIError as e:
                 icu_result = {"intervals_icu_comment": False, "intervals_icu_error": str(e)}
 
@@ -559,7 +564,7 @@ def save_activity_note(activity_id: str, note: str, client=None) -> dict:
     if not note.strip():
         return {"error": "Note cannot be empty."}
 
-    local_ok = memory.save_activity_note(activity_id, note.strip())
+    local_ok = memory.save_activity_note(activity_id, note)
     if not local_ok:
         return {"error": f"Could not save note for activity {activity_id} locally."}
 
@@ -568,7 +573,7 @@ def save_activity_note(activity_id: str, note: str, client=None) -> dict:
         return {"local_saved": True, "intervals_icu_updated": False}
 
     try:
-        client.post_activity_message(activity_id, note.strip())
+        client.post_activity_message(activity_id, note)
         return {"local_saved": True, "intervals_icu_updated": True}
     except IntervalsAPIError as e:
         return {
