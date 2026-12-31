@@ -200,6 +200,10 @@ class SqliteActivityCursor:
     def fetchone(self):
         return self.cursor.fetchone()
 
+    @property
+    def rowcount(self):
+        return self.cursor.rowcount
+
 
 class SqliteActivityConnection:
     def __init__(self):
@@ -208,7 +212,9 @@ class SqliteActivityConnection:
             CREATE TABLE training_metrics (
                 activity_id TEXT PRIMARY KEY, activity_date TEXT, activity_name TEXT,
                 activity_type TEXT, distance_meters REAL, moving_time_seconds REAL,
-                elevation_gain_meters REAL, calories REAL, rpe REAL, feel REAL,
+                elapsed_time_seconds INTEGER, elevation_gain_meters REAL,
+                total_elevation_loss_meters REAL, average_speed_mps REAL,
+                max_hr_bpm INTEGER, recording_device TEXT, calories REAL, rpe REAL, feel REAL,
                 icu_load REAL, average_hr REAL, fitness_ctl REAL, fatigue_atl REAL,
                 form_tsb REAL, is_deleted BOOLEAN, unrelated TEXT
             )
@@ -231,7 +237,10 @@ def test_activity_upsert_preserves_omitted_values_and_refreshes_edits():
     pipeline.db_conn = SqliteActivityConnection()
     initial = {
         **activity("123"), "type": "Run", "distance": 10000, "moving_time": 3000,
-        "total_elevation_gain": 100, "calories": 500, "icu_rpe": 7, "feel": 2,
+        "elapsed_time": 3300, "total_elevation_gain": 100,
+        "total_elevation_loss": 85, "average_speed": 3.2, "max_heartrate": 185,
+        "device_name": "Device A",
+        "calories": 500, "icu_rpe": 7, "feel": 2,
         "icu_training_load": 80, "average_hr": 140, "icu_ctl": 50, "icu_atl": 40,
     }
     pipeline._store_activities([initial])
@@ -246,8 +255,10 @@ def test_activity_upsert_preserves_omitted_values_and_refreshes_edits():
     result = stored_activity(pipeline)
     assert tuple(result[key] for key in (
         "activity_date", "activity_type", "distance_meters", "moving_time_seconds",
-        "elevation_gain_meters", "fitness_ctl", "fatigue_atl", "form_tsb",
-    )) == ("2026-01-02", "Ride", 20000, 3600, 250, 55, 40, 15)
+        "elapsed_time_seconds", "elevation_gain_meters", "total_elevation_loss_meters",
+        "average_speed_mps", "max_hr_bpm", "recording_device",
+        "fitness_ctl", "fatigue_atl", "form_tsb",
+    )) == ("2026-01-02", "Ride", 20000, 3600, 3300, 250, 85, 3.2, 185, "Device A", 55, 40, 15)
     assert tuple(result[key] for key in (
         "activity_name", "calories", "rpe", "feel", "icu_load", "average_hr", "unrelated",
     )) == ("Activity 123", 500, 7, 2, 80, 140, "keep")
@@ -264,21 +275,28 @@ def test_activity_upsert_distinguishes_zero_null_and_missing_aliases():
         **activity("123"), "distance": 100, "moving_time": 20,
         "total_elevation_gain": 10, "icu_rpe": 7, "feel": 3,
         "average_hr": 130, "icu_ctl": 50, "icu_atl": 40,
+        "elapsed_time": 30, "total_elevation_loss": 9,
+        "average_speed": 5, "max_heartrate": 160, "device_name": "Device A",
     }])
     pipeline._store_activities([{
         **activity("123"), "distance": 0, "moving_time": 0,
         "total_elevation_gain": 0, "icu_rpe": 0, "rpe": 8, "feel": None,
         "average_hr": 0, "average_heartrate": 150, "icu_ctl": 0,
+        "elapsed_time": 0, "total_elevation_loss": 0, "average_speed": 0,
+        "max_heartrate": 0, "device_name": "",
     }])
     result = stored_activity(pipeline)
     assert tuple(result[key] for key in (
         "distance_meters", "moving_time_seconds", "elevation_gain_meters", "rpe",
         "feel", "average_hr", "fitness_ctl", "fatigue_atl", "form_tsb",
-    )) == (0, 0, 0, 0, 3, 0, 0, 40, -40)
+        "elapsed_time_seconds", "total_elevation_loss_meters", "average_speed_mps",
+        "max_hr_bpm", "recording_device",
+    )) == (0, 0, 0, 0, 3, 0, 0, 40, -40, 0, 0, 0, 0, "")
 
     pipeline._store_activities([{
         **activity("123"), "name": None, "icu_rpe": None, "icu_atl": None,
-        "distance": None,
+        "distance": None, "elapsed_time": None, "total_elevation_loss": None,
+        "average_speed": None, "max_heartrate": None, "device_name": None,
     }])
     result = stored_activity(pipeline)
     assert result["activity_name"] is None
@@ -286,6 +304,10 @@ def test_activity_upsert_distinguishes_zero_null_and_missing_aliases():
     assert result["fatigue_atl"] == 40
     assert result["form_tsb"] == -40
     assert result["distance_meters"] == 0
+    assert tuple(result[key] for key in (
+        "elapsed_time_seconds", "total_elevation_loss_meters",
+        "average_speed_mps", "max_hr_bpm", "recording_device",
+    )) == (0, 0, 0, 0, "")
 
     pipeline._store_activities([{
         **activity("123"), "icu_rpe": None, "rpe": 5,
@@ -304,6 +326,44 @@ def test_activity_insert_does_not_invent_missing_metrics():
     assert result["distance_meters"] is None
     assert result["moving_time_seconds"] is None
     assert result["elevation_gain_meters"] is None
+    assert result["elapsed_time_seconds"] is None
+    assert result["total_elevation_loss_meters"] is None
+    assert result["average_speed_mps"] is None
+    assert result["max_hr_bpm"] is None
+    assert result["recording_device"] is None
+
+
+def test_activity_metric_backfill_only_fills_missing_columns():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    pipeline.db_conn.db.execute("""
+        INSERT INTO training_metrics (
+            activity_id, activity_date, activity_name, activity_type,
+            distance_meters, moving_time_seconds, elevation_gain_meters,
+            total_elevation_loss_meters, max_hr_bpm, recording_device, is_deleted
+        ) VALUES ('123', '2026-01-02', 'Keep name', 'Run', 5000, 1800, 20, 0, 170, 'Saved device', false)
+    """)
+    response = {
+        "id": "123", "elapsed_time": 1900, "total_elevation_loss": 55,
+        "average_speed": 2.8, "max_heartrate": 185, "device_name": "New device",
+    }
+    ranges = []
+    pipeline.icu_client.get_activities = lambda **kwargs: (ranges.append(kwargs) or [response])
+
+    assert pipeline.backfill_activity_coaching_metrics(date(2026, 1, 1), date(2026, 1, 31)) == 1
+    row = stored_activity(pipeline)
+    assert tuple(row[key] for key in (
+        "activity_name", "distance_meters", "total_elevation_loss_meters",
+        "elapsed_time_seconds", "average_speed_mps", "max_hr_bpm", "recording_device",
+    )) == ("Keep name", 5000, 0, 1900, 2.8, 170, "Saved device")
+    assert ranges == [{"oldest": "2026-01-01", "newest": "2026-01-31"}]
+
+    response.update(elapsed_time=2000, total_elevation_loss=60, average_speed=3.0)
+    assert pipeline.backfill_activity_coaching_metrics(date(2026, 1, 1), date(2026, 1, 31)) == 0
+    assert stored_activity(pipeline) == row
+    assert pipeline.db_conn.db.execute(
+        "SELECT COUNT(*) FROM training_metrics"
+    ).fetchone()[0] == 1
 
 
 def test_activity_upsert_preserves_null_metrics_and_form_without_both_inputs():

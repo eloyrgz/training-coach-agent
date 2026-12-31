@@ -99,6 +99,60 @@ class TrainingDataPipeline:
             self._generate_pending_embeddings()
         self.sync_daily_wellness(activity_date, activity_date)
 
+    def backfill_activity_coaching_metrics(self, start_date: date, end_date: date) -> int:
+        """Fill only missing coaching-metric fields for existing activities in a date range."""
+        if start_date > end_date:
+            raise ValueError("Activity backfill start date must not be after end date")
+
+        activities = self.icu_client.get_activities(
+            oldest=start_date.isoformat(),
+            newest=end_date.isoformat(),
+        )
+        if not isinstance(activities, list):
+            raise ValueError("Intervals.icu returned an invalid activity list")
+
+        activity_ids = set()
+        for activity in activities:
+            if not isinstance(activity, dict) or activity.get("id") is None:
+                raise ValueError("Intervals.icu returned an activity without an ID")
+            activity_id = str(activity["id"])
+            if not activity_id or activity_id in activity_ids:
+                raise ValueError("Intervals.icu returned an empty or duplicate activity ID")
+            activity_ids.add(activity_id)
+
+        query = """
+            UPDATE training_metrics
+            SET elapsed_time_seconds = COALESCE(elapsed_time_seconds, %s),
+                total_elevation_loss_meters = COALESCE(total_elevation_loss_meters, %s),
+                average_speed_mps = COALESCE(average_speed_mps, %s),
+                max_hr_bpm = COALESCE(max_hr_bpm, %s),
+                recording_device = COALESCE(recording_device, %s)
+            WHERE activity_id = %s AND is_deleted = false
+                AND (
+                    (elapsed_time_seconds IS NULL AND %s IS NOT NULL)
+                    OR (total_elevation_loss_meters IS NULL AND %s IS NOT NULL)
+                    OR (average_speed_mps IS NULL AND %s IS NOT NULL)
+                    OR (max_hr_bpm IS NULL AND %s IS NOT NULL)
+                    OR (recording_device IS NULL AND %s IS NOT NULL)
+                );
+        """
+        updated = 0
+        with self.db_conn.cursor() as cur:
+            for activity in activities:
+                metrics = (
+                    activity.get("elapsed_time"),
+                    activity.get("total_elevation_loss"),
+                    activity.get("average_speed"),
+                    activity.get("max_heartrate"),
+                    activity.get("device_name"),
+                )
+                if all(value is None for value in metrics):
+                    continue
+                cur.execute(query, (*metrics, str(activity["id"]), *metrics))
+                updated += cur.rowcount
+            self.db_conn.commit()
+        return updated
+
     def _store_activities(self, activities):
         for act in activities:
             if not isinstance(act, dict) or not act.get("id") or not act.get("start_date_local"):
@@ -115,7 +169,12 @@ class TrainingDataPipeline:
                 act_type = act.get('type')
                 distance = act.get('distance')
                 duration = act.get('moving_time')
+                elapsed_time = act.get('elapsed_time')
                 elevation = act.get('total_elevation_gain')
+                elevation_loss = act.get('total_elevation_loss')
+                average_speed = act.get('average_speed')
+                max_hr = act.get('max_heartrate')
+                recording_device = act.get('device_name')
                 rpe = aliased_value(act, 'icu_rpe', 'rpe')
                 feel = act.get('feel')
                 average_hr = aliased_value(act, 'average_hr', 'average_heartrate')
@@ -131,8 +190,8 @@ class TrainingDataPipeline:
                 # 1. Upsert quantitative metrics
                 upsert_query = """
                 INSERT INTO training_metrics 
-                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, is_deleted)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+                (activity_id, activity_date, activity_name, activity_type, distance_meters, moving_time_seconds, elevation_gain_meters, calories, rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb, elapsed_time_seconds, total_elevation_loss_meters, average_speed_mps, max_hr_bpm, recording_device, is_deleted)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
                 ON CONFLICT (activity_id) DO UPDATE SET
                     activity_date = EXCLUDED.activity_date,
                     activity_name = CASE WHEN %s THEN EXCLUDED.activity_name ELSE training_metrics.activity_name END,
@@ -154,15 +213,24 @@ class TrainingDataPipeline:
                         (CASE WHEN %s THEN EXCLUDED.fitness_ctl ELSE training_metrics.fitness_ctl END) -
                         (CASE WHEN %s THEN EXCLUDED.fatigue_atl ELSE training_metrics.fatigue_atl END) AS NUMERIC), 6)
                         ELSE training_metrics.form_tsb END,
+                    elapsed_time_seconds = CASE WHEN %s THEN EXCLUDED.elapsed_time_seconds ELSE training_metrics.elapsed_time_seconds END,
+                    total_elevation_loss_meters = CASE WHEN %s THEN EXCLUDED.total_elevation_loss_meters ELSE training_metrics.total_elevation_loss_meters END,
+                    average_speed_mps = CASE WHEN %s THEN EXCLUDED.average_speed_mps ELSE training_metrics.average_speed_mps END,
+                    max_hr_bpm = CASE WHEN %s THEN EXCLUDED.max_hr_bpm ELSE training_metrics.max_hr_bpm END,
+                    recording_device = CASE WHEN %s THEN EXCLUDED.recording_device ELSE training_metrics.recording_device END,
                     is_deleted    = false;
                 """
                 cur.execute(upsert_query, (
                     activity_id, act_date, name, act_type, distance, duration, elevation,
                     calories, rpe, feel, load, average_hr, ctl, atl, tsb,
+                    elapsed_time, elevation_loss, average_speed, max_hr, recording_device,
                     'name' in act, act_type is not None, distance is not None, duration is not None,
                     elevation is not None, calories is not None, rpe is not None, feel is not None,
                     load is not None, average_hr is not None,
                     has_ctl, has_atl, has_ctl, has_atl, has_ctl, has_atl, has_ctl, has_atl,
+                    elapsed_time is not None, elevation_loss is not None,
+                    average_speed is not None, max_hr is not None,
+                    recording_device is not None,
                 ))
                 
                 # 2. Extract subjective logs for context

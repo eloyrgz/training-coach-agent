@@ -35,7 +35,9 @@ def query_activities(
     USE THIS for 'top N' questions: e.g. '4 longest runs' → sort_by='distance', activity_type='Run', limit=4.
     IMPORTANT: always pass activity_type when the question is sport-specific.
     WeightTraining, Yoga and similar have null distance — always filter by activity_type to avoid mixing them in distance/duration queries.
-    Returns full activity details including date, name, distance, duration, CTL/ATL/TSB.
+    Returns synced activity details, including recording device, elapsed time (seconds),
+    elevation loss (meters), average speed (m/s), maximum heart rate (bpm), and CTL/ATL/TSB.
+    Compare speed within the same sport; trail and variable-terrain pace can mislead.
     """
     if start_date or end_date:
         start = start_date or "2000-01-01"
