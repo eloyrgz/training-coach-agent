@@ -131,6 +131,14 @@ TELEGRAM_BOT_TOKEN=your_bot_token_from_botfather
 # Leave empty to allow anyone (not recommended in production)
 TELEGRAM_ALLOWED_USER_IDS=123456789
 
+# --- OPTIONAL OPERATIONAL DIAGNOSTICS THRESHOLDS ---
+# These are read-only freshness thresholds for /diagnostics and the MCP tool.
+# They do not make live Intervals.icu account calls.
+OPERATIONAL_ACTIVITY_DELAY_HOURS=36
+OPERATIONAL_WELLNESS_DELAY_HOURS=36
+OPERATIONAL_NOTIFICATION_FAILED_THRESHOLD=2
+OPERATIONAL_STALE_PROCESSING_MINUTES=10
+
 # --- PLAN GENERATOR CONFIG ---
 # SQL schema for plan generator tables (default: plan_gen)
 PLAN_GEN_SCHEMA=plan_gen
@@ -181,9 +189,30 @@ in seconds; fixed-step totals are omitted when they cannot be calculated and
 disagreements between available totals are flagged.
 
 For MCP clients, run `python mcp_server.py` using stdio transport. The local
-server exposes `search_running_workouts` and `get_running_workout_details`; it
+server exposes `search_running_workouts`, `get_running_workout_details`, and
+`get_operational_diagnostics`; it
 uses the same database, Intervals.icu credentials and folder configuration as
 the coach.
+
+### Operational Diagnostics
+
+The read-only `get_operational_diagnostics` MCP tool and `GET /diagnostics`
+endpoint report local activity, wellness, notification queue, weekly recap,
+and webhook ledger state. They do not call Intervals.icu or send notifications.
+The view distinguishes upstream delay, absent normal activity, technical
+failure, and missing optional wellness fields. A notification/recap result
+reported by the local ledger is marked as sent or provider-send confirmed;
+that is not presented as proof of end-user delivery.
+
+Thresholds are configurable with `OPERATIONAL_ACTIVITY_DELAY_HOURS`,
+`OPERATIONAL_WELLNESS_DELAY_HOURS`, `OPERATIONAL_NOTIFICATION_FAILED_THRESHOLD`,
+and `OPERATIONAL_STALE_PROCESSING_MINUTES`. Repeated incidents are deduplicated
+in the alert reconciliation helper, and recovery produces a separate
+recovered state. Raw database errors and provider response text are bounded and
+secret-redacted before they can be displayed.
+
+Automated verification uses synthetic snapshots and fake channels only:
+`pytest -q test_operational_diagnostics.py test_activity_notification_delivery.py`.
 
 After the workout and date are clear, it schedules just that workout in
 Intervals.icu with the library's structured steps, duration and description.
