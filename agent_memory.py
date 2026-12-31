@@ -1,12 +1,13 @@
 import os
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from threading import Lock
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from equipment_analysis import summarize_equipment
 
 WELLNESS_METRICS = {
     "weight_kg": "kg",
@@ -58,6 +59,136 @@ class SupabaseAgentMemory:
                 pass
             self.conn = self._new_connection()
         return self.conn.cursor()
+
+    def create_sports_goal(self, values: dict) -> dict:
+        from psycopg2.extras import Json
+
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """INSERT INTO sports_goals
+                       (title, goal_type, priority, target_date, target_metrics, notes)
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       RETURNING *""",
+                    (values["title"], values["goal_type"], values["priority"],
+                     values["target_date"], Json(values["target_metrics"]), values["notes"]),
+                )
+                return dict(cur.fetchone())
+        except psycopg2.errors.UniqueViolation as error:
+            raise ValueError("A goal with this title and date already exists, including closed goals.") from error
+
+    def update_sports_goal(self, goal_id: int, changes: dict) -> dict | None:
+        from psycopg2.extras import Json
+
+        allowed = {"title", "goal_type", "priority", "target_date", "target_metrics", "notes", "status"}
+        if not changes or not changes.keys() <= allowed:
+            raise ValueError("Invalid goal changes.")
+        columns = list(changes)
+        values = [Json(changes[key]) if key == "target_metrics" else changes[key] for key in columns]
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    f"UPDATE sports_goals SET {', '.join(key + ' = %s' for key in columns)}, "
+                    "updated_at = now() WHERE id = %s RETURNING *",
+                    (*values, goal_id),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+        except psycopg2.errors.UniqueViolation as error:
+            raise ValueError("A goal with this title and date already exists, including closed goals.") from error
+
+    def list_sports_goals(self, include_closed: bool = False) -> list[dict]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM sports_goals WHERE (%s OR status = 'open') "
+                "ORDER BY CASE priority WHEN 'principal' THEN 0 ELSE 1 END, "
+                "target_date ASC NULLS LAST, id",
+                (include_closed,),
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+    def get_sports_goal(self, goal_id: int) -> dict | None:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM sports_goals WHERE id = %s", (goal_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def link_sports_goal(self, goal_id: int, kind: str, reference: str | int) -> bool:
+        schema = os.getenv("PLAN_GEN_SCHEMA", "plan_gen")
+        if not _SAFE_IDENTIFIER.fullmatch(schema):
+            raise ValueError("Invalid PLAN_GEN_SCHEMA.")
+        if kind == "activity":
+            query = """INSERT INTO sports_goal_activities (goal_id, activity_id)
+                SELECT g.id, a.activity_id FROM sports_goals g
+                JOIN training_metrics a ON a.activity_id = %s AND a.is_deleted = false
+                WHERE g.id = %s AND g.status = 'open'
+                ON CONFLICT DO NOTHING"""
+        elif kind == "plan":
+            query = f"""INSERT INTO sports_goal_plans (goal_id, plan_id)
+                SELECT g.id, p.id FROM sports_goals g
+                JOIN "{schema}".plan_instances p ON p.id = %s
+                WHERE g.id = %s AND g.status = 'open'
+                ON CONFLICT DO NOTHING"""
+        else:
+            raise ValueError("Invalid link kind.")
+        with self._cursor() as cur:
+            cur.execute(query, (reference, goal_id))
+            if cur.rowcount:
+                return True
+            table, column = (("sports_goal_activities", "activity_id") if kind == "activity"
+                             else ("sports_goal_plans", "plan_id"))
+            source = ("training_metrics source ON source.activity_id = l.activity_id AND source.is_deleted = false"
+                      if kind == "activity" else f'"{schema}".plan_instances source ON source.id = l.plan_id')
+            cur.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {table} l JOIN sports_goals g ON g.id = l.goal_id "
+                f"JOIN {source} "
+                f"WHERE l.goal_id = %s AND l.{column} = %s AND g.status = 'open') AS linked",
+                (goal_id, reference),
+            )
+            return cur.fetchone()["linked"]
+
+    def get_sports_goal_evidence(self, goal_id: int) -> dict:
+        schema = os.getenv("PLAN_GEN_SCHEMA", "plan_gen")
+        if not _SAFE_IDENTIFIER.fullmatch(schema):
+            raise ValueError("Invalid PLAN_GEN_SCHEMA.")
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT l.activity_id, a.activity_date::text, a.activity_name, a.activity_type,
+                          a.distance_meters, a.moving_time_seconds, a.elevation_gain_meters,
+                          (a.activity_id IS NOT NULL) AS available
+                   FROM sports_goal_activities l
+                   LEFT JOIN training_metrics a ON a.activity_id = l.activity_id AND a.is_deleted = false
+                   WHERE l.goal_id = %s ORDER BY a.activity_date DESC NULLS LAST, l.activity_id""",
+                (goal_id,),
+            )
+            activities = [dict(row) for row in cur.fetchall()]
+            cur.execute("SELECT plan_id FROM sports_goal_plans WHERE goal_id = %s ORDER BY plan_id", (goal_id,))
+            ids = [row["plan_id"] for row in cur.fetchall()]
+            if not ids:
+                return {"activities": activities, "plans": []}
+            cur.execute(
+                f"""SELECT l.plan_id, p.athlete_label, p.race_distance_km,
+                           p.available_weeks, p.target_weekly_hours, (p.id IS NOT NULL) AS available
+                    FROM sports_goal_plans l LEFT JOIN "{schema}".plan_instances p ON p.id = l.plan_id
+                    WHERE l.goal_id = %s ORDER BY l.plan_id""",
+                (goal_id,),
+            )
+            plans = [dict(row) for row in cur.fetchall()]
+        return {"activities": activities, "plans": plans}
+
+    def unlink_sports_goal(self, goal_id: int, kind: str, reference: str | int) -> bool:
+        if kind == "activity":
+            table, column = "sports_goal_activities", "activity_id"
+        elif kind == "plan":
+            table, column = "sports_goal_plans", "plan_id"
+        else:
+            raise ValueError("Invalid link kind.")
+        with self._cursor() as cur:
+            cur.execute(
+                f"DELETE FROM {table} WHERE goal_id = %s AND {column} = %s",
+                (goal_id, reference),
+            )
+            return cur.rowcount > 0
 
     def encode(self, text: str) -> list[float]:
         if self.encoder is None:
@@ -480,10 +611,10 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         query = f"""
         SELECT
-            activity_date::text, activity_name, activity_type,
+            activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, calories,
+            max_hr_bpm, recording_device, intervals_gear_id, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE is_deleted = false
@@ -504,10 +635,10 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         base_query = f"""
         SELECT
-            activity_date::text, activity_name, activity_type,
+            activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, calories,
+            max_hr_bpm, recording_device, intervals_gear_id, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
@@ -527,6 +658,197 @@ class SupabaseAgentMemory:
         except Exception as e:
             print(f"⚠️ Error fetching activities in range from Supabase: {e}")
             return []
+
+    def compare_longitudinal_performance(self, start_a: str, end_a: str, start_b: str, end_b: str, activity_type: str) -> dict:
+        """Compare all stored, non-deleted activity summaries in two periods."""
+        from longitudinal_analysis import compare_activity_summaries, validate_request
+
+        validate_request(start_a, end_a, start_b, end_b, activity_type)
+        query = """
+        SELECT activity_id, activity_date::text, activity_name, activity_type,
+               distance_meters, moving_time_seconds, elevation_gain_meters,
+               average_speed_mps, average_hr
+        FROM training_metrics
+        WHERE activity_date::date BETWEEN %s AND %s
+          AND activity_type = %s AND is_deleted = false
+        ORDER BY activity_date, activity_id;
+        """
+        with self._cursor() as cur:
+            cur.execute(query, (start_a, end_a, activity_type))
+            rows_a = [dict(row) for row in cur.fetchall()]
+            cur.execute(query, (start_b, end_b, activity_type))
+            rows_b = [dict(row) for row in cur.fetchall()]
+        return compare_activity_summaries(rows_a, rows_b, start_a, end_a, start_b, end_b, activity_type)
+
+    def create_equipment(self, name, model=None, usage_type=None, intervals_gear_id=None):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Equipment name is required")
+        for value in (model, usage_type, intervals_gear_id):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError("Optional equipment fields must be non-empty text")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO sports_equipment (name, model, usage_type, intervals_gear_id)
+                   VALUES (%s, %s, %s, %s) ON CONFLICT (intervals_gear_id) DO NOTHING
+                   RETURNING id, name, model, usage_type, status, intervals_gear_id""",
+                (name.strip(), model, usage_type, intervals_gear_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Intervals gear ID already belongs to another item")
+            return dict(row)
+
+    def update_equipment(self, equipment_id, name=None, model=None, usage_type=None, intervals_gear_id=None):
+        fields = (name, model, usage_type, intervals_gear_id)
+        if all(value is None for value in fields):
+            raise ValueError("At least one equipment field is required")
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in fields):
+            raise ValueError("Equipment fields must be non-empty text")
+        with self._cursor() as cur:
+            cur.execute(
+                """UPDATE sports_equipment SET
+                   name = COALESCE(%s, name), model = COALESCE(%s, model),
+                   usage_type = COALESCE(%s, usage_type),
+                   intervals_gear_id = COALESCE(%s, intervals_gear_id)
+                   WHERE id = %s
+                   RETURNING id, name, model, usage_type, status, intervals_gear_id""",
+                (*fields, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Equipment not found")
+            return dict(row)
+
+    def set_equipment_status(self, equipment_id, status):
+        if status not in ("active", "retired"):
+            raise ValueError("Status must be active or retired")
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE sports_equipment SET status = %s WHERE id = %s RETURNING id, name, status",
+                (status, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Equipment not found")
+            return dict(row)
+
+    def assign_equipment(self, activity_id, equipment_id):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment (activity_id, equipment_id)
+                   SELECT m.activity_id, e.id FROM training_metrics m
+                   CROSS JOIN sports_equipment e
+                   WHERE m.activity_id = %s AND m.is_deleted = false AND e.id = %s
+                   ON CONFLICT (activity_id) DO UPDATE SET equipment_id = EXCLUDED.equipment_id
+                   RETURNING activity_id, equipment_id""",
+                (activity_id, equipment_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity or equipment not found")
+            return dict(row)
+
+    def clear_equipment_assignment(self, activity_id):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment (activity_id, equipment_id)
+                   SELECT activity_id, NULL FROM training_metrics
+                   WHERE activity_id = %s AND is_deleted = false
+                   ON CONFLICT (activity_id) DO UPDATE SET equipment_id = NULL
+                   RETURNING activity_id, equipment_id""",
+                (activity_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity not found")
+            return dict(row)
+
+    def save_equipment_feedback(self, activity_id, discomfort=None, location=None,
+                                context=None, terrain=None, intensity=None):
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            raise ValueError("An activity ID is required")
+        if discomfort is not None and (type(discomfort) is not int or not 0 <= discomfort <= 10):
+            raise ValueError("Discomfort must be an integer from 0 to 10")
+        fields = (location, context, terrain, intensity)
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in fields):
+            raise ValueError("Feedback text fields must be non-empty")
+        if discomfort is None and all(value is None for value in fields):
+            raise ValueError("At least one feedback field is required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO activity_equipment_feedback
+                   (activity_id, discomfort, location, context, terrain, intensity)
+                   SELECT activity_id, %s, %s, %s, %s, %s FROM training_metrics
+                   WHERE activity_id = %s AND is_deleted = false
+                   ON CONFLICT (activity_id) DO UPDATE SET
+                     discomfort = COALESCE(EXCLUDED.discomfort, activity_equipment_feedback.discomfort),
+                     location = COALESCE(EXCLUDED.location, activity_equipment_feedback.location),
+                     context = COALESCE(EXCLUDED.context, activity_equipment_feedback.context),
+                     terrain = COALESCE(EXCLUDED.terrain, activity_equipment_feedback.terrain),
+                     intensity = COALESCE(EXCLUDED.intensity, activity_equipment_feedback.intensity)
+                   RETURNING activity_id, discomfort, location, context, terrain, intensity""",
+                (discomfort, location, context, terrain, intensity, activity_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("Activity not found")
+            return dict(row)
+
+    def equipment_report(self, equipment_ids=None):
+        if equipment_ids is not None and (not equipment_ids or len(equipment_ids) > 50
+                or any(type(value) is not int or value <= 0 for value in equipment_ids)):
+            raise ValueError("Provide 1 to 50 equipment IDs")
+        with self._cursor() as cur:
+            query = "SELECT id, name, model, usage_type, status, intervals_gear_id FROM sports_equipment"
+            params = ()
+            if equipment_ids is not None:
+                query += " WHERE id IN (" + ", ".join(["%s"] * len(equipment_ids)) + ")"
+                params = tuple(equipment_ids)
+            cur.execute(query + " ORDER BY id", params)
+            equipment = [dict(row) for row in cur.fetchall()]
+            if equipment_ids is not None and {row["id"] for row in equipment} != set(equipment_ids):
+                raise ValueError("Equipment not found")
+            if not equipment:
+                return summarize_equipment([], [])
+            ids = [row["id"] for row in equipment]
+            placeholders = ", ".join(["%s"] * len(ids))
+            cur.execute(
+                """SELECT e.id AS equipment_id, m.activity_id, m.activity_date, m.activity_name,
+                          m.activity_type, m.distance_meters, m.moving_time_seconds, m.rpe, m.feel,
+                          m.intervals_gear_id, f.discomfort, f.location, f.context, f.terrain, f.intensity,
+                          CASE WHEN a.activity_id IS NULL THEN 'intervals' ELSE 'manual' END AS assignment_source
+                   FROM training_metrics m
+                   LEFT JOIN activity_equipment a ON a.activity_id = m.activity_id
+                   JOIN sports_equipment e ON e.id = a.equipment_id
+                     OR (a.activity_id IS NULL AND e.intervals_gear_id = m.intervals_gear_id)
+                   LEFT JOIN activity_equipment_feedback f ON f.activity_id = m.activity_id
+                   WHERE m.is_deleted = false AND e.id IN (""" + placeholders + """)
+                   ORDER BY m.activity_date DESC, m.activity_id""",
+                tuple(ids),
+            )
+            activities = [dict(row) for row in cur.fetchall()]
+            activity_ids = [row["activity_id"] for row in activities]
+            notes = {}
+            if activity_ids:
+                placeholders = ", ".join(["%s"] * len(activity_ids))
+                cur.execute(
+                    "SELECT activity_id, original_text FROM injury_logs WHERE activity_id IN ("
+                    + placeholders + ") ORDER BY id", tuple(activity_ids),
+                )
+                for note in cur.fetchall():
+                    notes.setdefault(note["activity_id"], []).append(note["original_text"])
+            for row in activities:
+                row["notes"] = notes.get(row["activity_id"], [])
+                for key, value in row.items():
+                    if isinstance(value, Decimal):
+                        row[key] = float(value)
+                    elif isinstance(value, (date,)):
+                        row[key] = value.isoformat()
+            return summarize_equipment(equipment, activities)
 
     def get_weekly_load_trend(self, week_start: date, week_end: date, lookback_weeks: int = 5):
         """Return weekly activity volume and training-load trends through week_end."""
@@ -561,6 +883,128 @@ class SupabaseAgentMemory:
         except Exception as error:
             print(f"⚠️ Error fetching weekly load trend: {error}")
             return []
+
+    def get_operational_diagnostics_snapshot(self) -> dict:
+        """Read bounded local database freshness and notification state without upstream calls."""
+        snapshot = {
+            "activity": {},
+            "wellness": {},
+            "notifications": {},
+            "recaps": {},
+            "webhook": {},
+        }
+        try:
+            with self._cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        (SELECT max(activity_date)
+                         FROM training_metrics
+                         WHERE is_deleted = false) AS latest_activity_date,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'failed') AS notification_failed,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'queued') AS notification_queued,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'processing'
+                           AND updated_at < now() - (%s * interval '1 minute')
+                           ) AS notification_stale_processing,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'processing') AS notification_processing,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE tg_message_id IS NOT NULL
+                            OR status = 'done') AS notification_sent_confirmations,
+                        (SELECT last_error
+                         FROM activity_events
+                         WHERE last_error IS NOT NULL
+                         ORDER BY updated_at DESC
+                         LIMIT 1) AS notification_last_error,
+                        (SELECT count(*)
+                         FROM weekly_recaps
+                         WHERE status = 'failed') AS recap_failed,
+                        (SELECT count(*)
+                         FROM weekly_recaps
+                         WHERE status = 'sent') AS recap_sent,
+                        (SELECT last_error
+                         FROM weekly_recaps
+                         WHERE last_error IS NOT NULL
+                         ORDER BY updated_at DESC
+                         LIMIT 1) AS recap_last_error;
+                    """,
+                    (
+                        max(
+                            1,
+                            int(os.getenv("OPERATIONAL_STALE_PROCESSING_MINUTES", "10")),
+                        ),
+                    ),
+                )
+                row = cursor.fetchone()
+                if row:
+                    snapshot["notifications"] = {
+                        "failed": row["notification_failed"],
+                        "queued": row["notification_queued"],
+                        "processing": row["notification_processing"],
+                        "stale_processing": row["notification_stale_processing"],
+                        "sent_confirmations": row["notification_sent_confirmations"],
+                        "last_error": row["notification_last_error"],
+                    }
+                    snapshot["recaps"] = {
+                        "failed": row["recap_failed"],
+                        "sent": row["recap_sent"],
+                        "last_error": row["recap_last_error"],
+                    }
+                    latest_activity_date = row["latest_activity_date"]
+                    snapshot["activity"]["latest_activity_date"] = (
+                        latest_activity_date.isoformat()
+                        if isinstance(latest_activity_date, (date, datetime))
+                        else latest_activity_date
+                    )
+                    if isinstance(latest_activity_date, datetime):
+                        snapshot["activity"]["latest_synced_at"] = latest_activity_date
+                    elif isinstance(latest_activity_date, date):
+                        snapshot["activity"]["latest_synced_at"] = datetime.combine(
+                            latest_activity_date, time.min, tzinfo=timezone.utc
+                        )
+
+                cursor.execute(
+                    """
+                    SELECT wellness_date, synced_at, last_metric_change_at,
+                           weight_kg, steps, resting_hr, sleep_seconds, sleep_score,
+                           avg_sleep_hr, sleep_quality, hrv, spo2
+                    FROM daily_wellness
+                    ORDER BY wellness_date DESC
+                    LIMIT 1;
+                    """
+                )
+                wellness_row = cursor.fetchone()
+                if wellness_row:
+                    field_names = (
+                        "weight_kg", "steps", "resting_hr", "sleep_seconds",
+                        "sleep_score", "avg_sleep_hr", "sleep_quality", "hrv", "spo2",
+                    )
+                    snapshot["wellness"] = {
+                        "latest_wellness_date": wellness_row["wellness_date"].isoformat(),
+                        "latest_synced_at": wellness_row["synced_at"],
+                        "last_metric_change_at": wellness_row["last_metric_change_at"],
+                        "present_fields": [
+                            name for name in field_names
+                            if wellness_row[name] is not None
+                        ],
+                    }
+        except Exception as error:
+            snapshot["activity"]["technical_error"] = str(error)
+            snapshot["wellness"]["technical_error"] = str(error)
+            snapshot["notifications"]["technical_error"] = str(error)
+        snapshot["webhook"] = {
+            "duplicates": 0,
+            "ignored": 0,
+        }
+        return snapshot
 
     def get_daily_wellness(self, start_date: date, end_date: date) -> dict[str, dict]:
         """Return available daily wellness values keyed by their local date."""

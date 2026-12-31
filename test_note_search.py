@@ -222,6 +222,7 @@ def test_mcp_search_delegates_and_closes_connection(monkeypatch):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fastmcp)
     monkeypatch.setitem(sys.modules, "plan_tools", ModuleType("plan_tools"))
+    monkeypatch.setitem(sys.modules, "coach_tools", SimpleNamespace(memory=object()))
     monkeypatch.setitem(sys.modules, "agent_memory", SimpleNamespace(SupabaseAgentMemory=FakeMemory))
     spec = importlib.util.spec_from_file_location("isolated_mcp", "mcp_server.py")
     module = importlib.util.module_from_spec(spec)

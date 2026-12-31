@@ -7,10 +7,104 @@ from agent_memory import SupabaseAgentMemory
 from activity_analysis import STREAM_TYPES, fetch_activity_data, is_valid_activity_id, summarize_activity
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
 from workout_comparison import compare_steps
+from goal_tracking import goal_conflicts, goal_progress, validate_goal_changes
 
 load_dotenv(override=True)
 
 memory = SupabaseAgentMemory()
+
+
+@tool
+def create_sports_goal(
+    title: str, goal_type: str, priority: str = "secondary",
+    target_date: Optional[str] = None, target_metrics: Optional[dict] = None,
+    notes: Optional[str] = None,
+) -> dict:
+    """Create an explicitly requested sports goal. Date and plan are optional.
+
+    priority is principal or secondary; target_metrics maps metric names to
+    objects with numeric value and unit, e.g. {"distance": {"value": 42, "unit": "km"}}.
+    Same case-insensitive title and date, including no date and closed goals, is a duplicate.
+    """
+    try:
+        values = validate_goal_changes({
+            "title": title, "goal_type": goal_type, "priority": priority,
+            "target_date": target_date, "target_metrics": target_metrics if target_metrics is not None else {},
+            "notes": notes,
+        })
+        return memory.create_sports_goal(values)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def edit_sports_goal(goal_id: int, changes: dict) -> dict:
+    """Edit specified goal fields only. Use null to clear target_date or notes.
+
+    Supported fields: title, goal_type, priority, target_date, target_metrics,
+    notes. target_metrics replaces the existing metric object. Closing uses close_sports_goal.
+    """
+    try:
+        values = validate_goal_changes(changes)
+        return memory.update_sports_goal(goal_id, values) or {"error": "Goal not found."}
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def close_sports_goal(goal_id: int) -> dict:
+    """Close the requested goal without deleting its details or associations."""
+    return memory.update_sports_goal(goal_id, {"status": "closed"}) or {"error": "Goal not found."}
+
+
+@tool
+def list_sports_goals(include_closed: bool = False) -> dict:
+    """List goals and possible same-date conflicts; closed goals are optional."""
+    goals = memory.list_sports_goals(include_closed)
+    return {"goals": goals, "possible_conflicts": goal_conflicts(goals)}
+
+
+@tool
+def link_sports_goal(goal_id: int, kind: str, reference: str) -> dict:
+    """Explicitly link an open goal to an existing local activity or generated plan.
+
+    kind is activity or plan; reference is an activity ID or numeric plan ID.
+    Repeated links are idempotent. No calendar or external account is modified.
+    """
+    if kind not in ("activity", "plan") or not isinstance(reference, str) or not reference.strip():
+        return {"error": "Supply kind activity or plan and a reference ID."}
+    reference = reference.strip()
+    if kind == "plan":
+        if not reference.isascii() or not reference.isdigit() or int(reference) < 1:
+            return {"error": "Plan ID must be a positive integer."}
+        reference = int(reference)
+    if not memory.link_sports_goal(goal_id, kind, reference):
+        return {"error": "Open goal or referenced local record not found."}
+    return {"goal_id": goal_id, "kind": kind, "reference": reference, "linked": True}
+
+
+@tool
+def unlink_sports_goal(goal_id: int, kind: str, reference: str) -> dict:
+    """Remove an explicitly requested activity or plan association, not the underlying record."""
+    if kind not in ("activity", "plan") or not isinstance(reference, str) or not reference.strip():
+        return {"error": "Supply kind activity or plan and a reference ID."}
+    reference = reference.strip()
+    if kind == "plan":
+        if not reference.isascii() or not reference.isdigit() or int(reference) < 1:
+            return {"error": "Plan ID must be a positive integer."}
+        reference = int(reference)
+    if not memory.unlink_sports_goal(goal_id, kind, reference):
+        return {"error": "Goal association not found."}
+    return {"goal_id": goal_id, "kind": kind, "reference": reference, "linked": False}
+
+
+@tool
+def get_sports_goal_progress(goal_id: int) -> dict:
+    """Show explicitly linked observed activities, plans, gaps and limitations; no readiness estimate."""
+    goal = memory.get_sports_goal(goal_id)
+    if not goal:
+        return {"error": "Goal not found."}
+    return goal_progress(goal, memory.get_sports_goal_evidence(goal_id))
 
 
 @tool
@@ -113,6 +207,20 @@ def get_rest_days(start_date: str, end_date: str) -> dict:
 def compare_periods(start_a: str, end_a: str, start_b: str, end_b: str, activity_type: Optional[str] = None) -> dict:
     """Compare two training periods side by side: volume, CTL/ATL/TSB, RPE."""
     return memory.compare_periods(start_a, end_a, start_b, end_b, activity_type)
+
+
+@tool
+def compare_longitudinal_performance(start_a: str, end_a: str, start_b: str, end_b: str, activity_type: str) -> dict:
+    """Compare candidate sessions in two non-overlapping date periods (YYYY-MM-DD).
+
+    activity_type is Run, TrailRun, Ride or MountainBikeRide. Returns matched
+    observations, exclusions and limitations; HR quality and workout type are
+    unknown, so matches and speed/HR are not proof of fitness improvement.
+    """
+    try:
+        return memory.compare_longitudinal_performance(start_a, end_a, start_b, end_b, activity_type)
+    except ValueError as error:
+        return {"error": str(error)}
 
 
 @tool
@@ -678,6 +786,87 @@ def analyze_activity(
 
 
 @tool
+def create_sports_equipment(
+    name: str, model: Optional[str] = None, usage_type: Optional[str] = None,
+    intervals_gear_id: Optional[str] = None,
+) -> dict:
+    """Create one individual item or shoe pair. Only use an Intervals gear ID explicitly provided
+    by the user or returned by a tool; never guess one. Model and intended use are optional."""
+    try:
+        return memory.create_equipment(name, model, usage_type, intervals_gear_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def update_sports_equipment(
+    equipment_id: int, name: Optional[str] = None, model: Optional[str] = None,
+    usage_type: Optional[str] = None, intervals_gear_id: Optional[str] = None,
+) -> dict:
+    """Update an identified item's name, model, usage type or known Intervals gear ID.
+    Omitted fields are preserved. Never guess a gear ID."""
+    try:
+        return memory.update_equipment(equipment_id, name, model, usage_type, intervals_gear_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def set_sports_equipment_status(equipment_id: int, status: str) -> dict:
+    """Set an identified equipment item to active or retired. Retirement preserves its history."""
+    try:
+        return memory.set_equipment_status(equipment_id, status)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def assign_sports_equipment(activity_id: str, equipment_id: int) -> dict:
+    """Assign or correct one item for an identified activity. Only call after explicit user request.
+    The manual assignment overrides the Intervals gear ID locally without changing it upstream."""
+    try:
+        return memory.assign_equipment(activity_id, equipment_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def clear_sports_equipment_assignment(activity_id: str) -> dict:
+    """Mark the equipment for an identified activity as unknown on explicit user request.
+    This locally overrides even an imported ID without deleting that upstream observation."""
+    try:
+        return memory.clear_equipment_assignment(activity_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def record_equipment_feedback(
+    activity_id: str, discomfort: Optional[int] = None, location: Optional[str] = None,
+    context: Optional[str] = None, terrain: Optional[str] = None,
+    intensity: Optional[str] = None,
+) -> dict:
+    """Record user-provided feedback for an identified activity. Discomfort is 0-10: zero means
+    explicitly no discomfort, null means unknown. Only supply fields the user stated; omitted
+    fields preserve prior feedback. Existing activity notes are not modified."""
+    try:
+        return memory.save_equipment_feedback(activity_id, discomfort, location, context, terrain, intensity)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def compare_sports_equipment(equipment_ids: Optional[list[int]] = None) -> dict:
+    """List equipment and compare assigned activities, mileage, time and user-reported feedback.
+    Optional equipment IDs select items; omit for all. Includes activity notes and sample sizes.
+    Associations are not diagnoses or proof of causation; unknown discomfort is not zero."""
+    try:
+        return memory.equipment_report(equipment_ids)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
 def get_medical_background() -> list:
     """Get the athlete's stored medical background (prior injuries, surgeries, chronic conditions).
     Use when the user asks about their injury history, medical conditions, or when providing injury advice."""
@@ -688,6 +877,13 @@ def get_medical_background() -> list:
 
 
 ALL_TOOLS = [
+    create_sports_goal,
+    edit_sports_goal,
+    close_sports_goal,
+    list_sports_goals,
+    link_sports_goal,
+    unlink_sports_goal,
+    get_sports_goal_progress,
     get_latest_metrics,
     query_activities,
     query_wellness,
@@ -698,6 +894,7 @@ ALL_TOOLS = [
     get_sport_breakdown,
     get_rest_days,
     compare_periods,
+    compare_longitudinal_performance,
     get_streak,
     add_training_note,
     get_scheduled_workouts,
@@ -706,5 +903,12 @@ ALL_TOOLS = [
     compare_planned_vs_actual,
     analyze_activity,
     log_rpe,
+    create_sports_equipment,
+    update_sports_equipment,
+    set_sports_equipment_status,
+    assign_sports_equipment,
+    clear_sports_equipment_assignment,
+    record_equipment_feedback,
+    compare_sports_equipment,
     get_medical_background,
 ]

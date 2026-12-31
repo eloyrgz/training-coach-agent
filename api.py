@@ -31,6 +31,7 @@ from agent_memory import SupabaseAgentMemory
 from injury_agent import close_db_memory
 from sync_pipeline import build_pipeline_from_env
 from weekly_recap_email import INLINE_ICON_CONTENT_IDS, build_weekly_recap_email, summarize_activities
+from operational_diagnostics import diagnose_snapshot
 
 load_dotenv(override=True)
 logger = logging.getLogger("uvicorn.error.training_coach")
@@ -271,6 +272,14 @@ def _send_weekly_recap_email(
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/diagnostics")
+def diagnostics(authorization: str | None = Header(default=None)):
+    """Return read-only local operational diagnostics without live upstream calls."""
+    _check_auth(authorization)
+    snapshot = db_memory.get_operational_diagnostics_snapshot()
+    return diagnose_snapshot(snapshot)
 
 
 @app.get("/ntc/workout/{workout_id}", response_class=HTMLResponse)

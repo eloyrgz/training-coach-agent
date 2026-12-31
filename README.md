@@ -131,6 +131,14 @@ TELEGRAM_BOT_TOKEN=your_bot_token_from_botfather
 # Leave empty to allow anyone (not recommended in production)
 TELEGRAM_ALLOWED_USER_IDS=123456789
 
+# --- OPTIONAL OPERATIONAL DIAGNOSTICS THRESHOLDS ---
+# These are read-only freshness thresholds for /diagnostics and the MCP tool.
+# They do not make live Intervals.icu account calls.
+OPERATIONAL_ACTIVITY_DELAY_HOURS=36
+OPERATIONAL_WELLNESS_DELAY_HOURS=36
+OPERATIONAL_NOTIFICATION_FAILED_THRESHOLD=2
+OPERATIONAL_STALE_PROCESSING_MINUTES=10
+
 # --- PLAN GENERATOR CONFIG ---
 # SQL schema for plan generator tables (default: plan_gen)
 PLAN_GEN_SCHEMA=plan_gen
@@ -245,6 +253,28 @@ Semantic results omit pending/legacy notes and report that limitation; test
 Spanish recall, latency and coverage on representative consented data before
 relying on them.
 
+### Sports Goals
+
+Apply `sql/sports_goals.sql` manually to the coach Postgres database before using
+the goal tools; it creates RLS-enabled tables and does not change existing data.
+Ask the coach to create, edit, list or close a sports goal. Goals can be
+competitive or non-competitive, have `principal` or `secondary` priority, and
+need neither a target date nor a plan. Optional numeric targets use named
+values and units, for example `{"distance": {"value": 42, "unit": "km"}}`.
+Titles are unique case-insensitively for the same date (including no date);
+closed goals retain their identity. Editing replaces the target-metrics object;
+dates and notes can be cleared.
+
+Use the activity ID returned by `query_activities` or plan ID from `list_plans`
+to explicitly link a goal; links can also be removed and repeated links do not
+duplicate records. These operations only change coach database goal records,
+not the Intervals.icu account or calendar. Progress displays linked, locally
+synced activities and plans, including missing/deleted references, and reports
+data gaps. It does not infer plan adherence, goal completion, readiness,
+predictions or unavailable metrics. Same-date goals are flagged as *possible*
+conflicts, not proven schedule conflicts. The coach considers stored goals
+when discussing training, without assuming availability or requiring a plan.
+
 ### Schedule a Running Library Workout
 
 Ask the coach, for example: "Find a foundation run under 45 minutes" or
@@ -260,9 +290,31 @@ in seconds; fixed-step totals are omitted when they cannot be calculated and
 disagreements between available totals are flagged.
 
 For MCP clients, run `python mcp_server.py` using stdio transport. The local
-server exposes `search_running_workouts` and `get_running_workout_details`; it
+server exposes `search_running_workouts`, `get_running_workout_details`,
+`query_wellness`, `search_notes`, `compare_longitudinal_performance`, and
+`get_operational_diagnostics`; it
 uses the same database, Intervals.icu credentials and folder configuration as
 the coach.
+
+### Operational Diagnostics
+
+The read-only `get_operational_diagnostics` MCP tool and `GET /diagnostics`
+endpoint report local activity, wellness, notification queue, weekly recap,
+and webhook ledger state. They do not call Intervals.icu or send notifications.
+The view distinguishes upstream delay, absent normal activity, technical
+failure, and missing optional wellness fields. A notification/recap result
+reported by the local ledger is marked as sent or provider-send confirmed;
+that is not presented as proof of end-user delivery.
+
+Thresholds are configurable with `OPERATIONAL_ACTIVITY_DELAY_HOURS`,
+`OPERATIONAL_WELLNESS_DELAY_HOURS`, `OPERATIONAL_NOTIFICATION_FAILED_THRESHOLD`,
+and `OPERATIONAL_STALE_PROCESSING_MINUTES`. Repeated incidents are deduplicated
+in the alert reconciliation helper, and recovery produces a separate
+recovered state. Raw database errors and provider response text are bounded and
+secret-redacted before they can be displayed.
+
+Automated verification uses synthetic snapshots and fake channels only:
+`pytest -q test_operational_diagnostics.py test_activity_notification_delivery.py`.
 
 After the workout and date are clear, it schedules just that workout in
 Intervals.icu with the library's structured steps, duration and description.
@@ -500,6 +552,28 @@ comparisons misleading. No new derived metric is stored. Those metrics, raw stre
 original activity files remain in Intervals.icu and are fetched only by detailed analysis.
 Do not run a historical sync against production as part of this change.
 
+#### Longitudinal performance report
+
+`compare_longitudinal_performance` is available to the chat agent and stdio MCP
+clients. Pass `start_a`, `end_a`, `start_b`, `end_b` as inclusive `YYYY-MM-DD`
+dates and `activity_type` as `Run`, `TrailRun`, `Ride`, or `MountainBikeRide`.
+Periods must not overlap and may each cover at most 366 days. B is compared with A.
+All non-deleted stored activities for that sport and each period are considered.
+The report lists each included or excluded activity, reasons, sample size, matched
+pairs, units and observed changes. It matches each session at most once using
+duration (within 20% of the longer session), average HR (5 bpm), and elevation
+gain per km (10 m/km); these are heuristic candidate matches, not proof of
+equivalent workouts. Names suggesting intervals are excluded, but other interval
+workouts cannot be reliably identified from the stored summaries.
+
+HR sensor source and reliability are unknown, even when a recording device is
+known. Route, actual surface, gradient profile, conditions, and workout type
+are not established by sport or elevation gain. Speed/HR is only a rough
+descriptive proxy; the report cannot establish improved fitness or causation.
+Stored historical summaries do not support cadence, HR at comparable external
+effort, or longitudinal HR drift/decoupling. Individual stream-based analysis
+remains separate; this report makes no live Intervals.icu requests or writes.
+
 #### Wellness sync diagnostics
 
 Apply `sql/proactive_notifications.sql` on existing databases before running the updated sync.
@@ -530,6 +604,38 @@ Activity sync reconciles omissions only after a non-empty bulk response and a su
 per-ID lookup returning HTTP 404. Confirmed deletions are soft-deleted, excluded from activity
 and aggregate queries, and their pending notification state is closed. Later upserts reactivate
 restored activities; empty or failed responses do not delete local records.
+
+#### Sports equipment and feedback
+
+Apply `sql/sports_equipment.sql` before deploying the updated sync or equipment tools. Activity
+sync stores Intervals.icu's `gear.id` when present; omitted, null, or malformed gear values do not
+erase a previously saved ID. Intervals may assign default gear, so this is an upstream association,
+not proof that the item was used. The [Intervals.icu developer confirms that activity responses
+may contain only the gear ID](https://forum.intervals.icu/t/api-access-to-intervals-icu/609/491).
+The local catalog can link an item to an explicitly identified Intervals gear ID; it does not
+fetch or modify the upstream catalog. To populate historical IDs, run the normal activity sync
+for the desired date range after the migration, when authorized.
+
+In conversation, create individual items or shoe pairs with a name, optional model and intended
+use, and optionally the known Intervals gear ID. List them and compare them by asking the coach;
+mark items active or retired without deleting history. Identify the exact activity before assigning
+or correcting its item. A local correction takes precedence over the imported association and
+survives subsequent syncs; it never changes Intervals. One local item is tracked per activity.
+Items can also be updated to add a known upstream ID. A user can explicitly mark an activity's
+equipment unknown; this overrides the imported association without deleting it. Unmatched or
+missing IDs remain unknown.
+
+Record only user-supplied activity feedback: discomfort from 0 to 10, location, context, terrain,
+and intensity. Zero is an explicit report of no discomfort; missing is unknown. Partial updates
+retain previously recorded fields and never replace existing notes. Reports include linked notes,
+activity details, assignment source, totals and observation counts, plus breakdowns by terrain,
+duration and reported intensity. Totals cover only synced, assigned, non-deleted activities and
+may omit earlier use or missing distances and times. Comparisons are descriptive, often have small
+or uneven samples, and can be affected by training load, terrain, intensity, existing symptoms
+and other confounders; they do not establish causation or diagnose injuries.
+
+Run `python -m pytest -q test_sports_equipment.py test_wellness_sync.py` for offline regression
+coverage of sync updates, manual correction, preserved notes, missing values and feedback.
 
 Proactive notification architecture, OAuth setup, deployment, event lifecycle, feedback behavior, and troubleshooting are documented in [docs/PROACTIVE_NOTIFICATIONS.md](docs/PROACTIVE_NOTIFICATIONS.md). Apply `sql/proactive_notifications.sql` before using notifications on a new database.
 
