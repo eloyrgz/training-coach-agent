@@ -1,7 +1,7 @@
 import os
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from threading import Lock
 
@@ -564,6 +564,128 @@ class SupabaseAgentMemory:
         except Exception as error:
             print(f"⚠️ Error fetching weekly load trend: {error}")
             return []
+
+    def get_operational_diagnostics_snapshot(self) -> dict:
+        """Read bounded local database freshness and notification state without upstream calls."""
+        snapshot = {
+            "activity": {},
+            "wellness": {},
+            "notifications": {},
+            "recaps": {},
+            "webhook": {},
+        }
+        try:
+            with self._cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        (SELECT max(activity_date)
+                         FROM training_metrics
+                         WHERE is_deleted = false) AS latest_activity_date,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'failed') AS notification_failed,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'queued') AS notification_queued,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'processing'
+                           AND updated_at < now() - (%s * interval '1 minute')
+                           ) AS notification_stale_processing,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE status = 'processing') AS notification_processing,
+                        (SELECT count(*)
+                         FROM activity_events
+                         WHERE tg_message_id IS NOT NULL
+                            OR status = 'done') AS notification_sent_confirmations,
+                        (SELECT last_error
+                         FROM activity_events
+                         WHERE last_error IS NOT NULL
+                         ORDER BY updated_at DESC
+                         LIMIT 1) AS notification_last_error,
+                        (SELECT count(*)
+                         FROM weekly_recaps
+                         WHERE status = 'failed') AS recap_failed,
+                        (SELECT count(*)
+                         FROM weekly_recaps
+                         WHERE status = 'sent') AS recap_sent,
+                        (SELECT last_error
+                         FROM weekly_recaps
+                         WHERE last_error IS NOT NULL
+                         ORDER BY updated_at DESC
+                         LIMIT 1) AS recap_last_error;
+                    """,
+                    (
+                        max(
+                            1,
+                            int(os.getenv("OPERATIONAL_STALE_PROCESSING_MINUTES", "10")),
+                        ),
+                    ),
+                )
+                row = cursor.fetchone()
+                if row:
+                    snapshot["notifications"] = {
+                        "failed": row["notification_failed"],
+                        "queued": row["notification_queued"],
+                        "processing": row["notification_processing"],
+                        "stale_processing": row["notification_stale_processing"],
+                        "sent_confirmations": row["notification_sent_confirmations"],
+                        "last_error": row["notification_last_error"],
+                    }
+                    snapshot["recaps"] = {
+                        "failed": row["recap_failed"],
+                        "sent": row["recap_sent"],
+                        "last_error": row["recap_last_error"],
+                    }
+                    latest_activity_date = row["latest_activity_date"]
+                    snapshot["activity"]["latest_activity_date"] = (
+                        latest_activity_date.isoformat()
+                        if isinstance(latest_activity_date, (date, datetime))
+                        else latest_activity_date
+                    )
+                    if isinstance(latest_activity_date, datetime):
+                        snapshot["activity"]["latest_synced_at"] = latest_activity_date
+                    elif isinstance(latest_activity_date, date):
+                        snapshot["activity"]["latest_synced_at"] = datetime.combine(
+                            latest_activity_date, time.min, tzinfo=timezone.utc
+                        )
+
+                cursor.execute(
+                    """
+                    SELECT wellness_date, synced_at, last_metric_change_at,
+                           weight_kg, steps, resting_hr, sleep_seconds, sleep_score,
+                           avg_sleep_hr, sleep_quality, hrv, spo2
+                    FROM daily_wellness
+                    ORDER BY wellness_date DESC
+                    LIMIT 1;
+                    """
+                )
+                wellness_row = cursor.fetchone()
+                if wellness_row:
+                    field_names = (
+                        "weight_kg", "steps", "resting_hr", "sleep_seconds",
+                        "sleep_score", "avg_sleep_hr", "sleep_quality", "hrv", "spo2",
+                    )
+                    snapshot["wellness"] = {
+                        "latest_wellness_date": wellness_row["wellness_date"].isoformat(),
+                        "latest_synced_at": wellness_row["synced_at"],
+                        "last_metric_change_at": wellness_row["last_metric_change_at"],
+                        "present_fields": [
+                            name for name in field_names
+                            if wellness_row[name] is not None
+                        ],
+                    }
+        except Exception as error:
+            snapshot["activity"]["technical_error"] = str(error)
+            snapshot["wellness"]["technical_error"] = str(error)
+            snapshot["notifications"]["technical_error"] = str(error)
+        snapshot["webhook"] = {
+            "duplicates": 0,
+            "ignored": 0,
+        }
+        return snapshot
 
     def get_daily_wellness(self, start_date: date, end_date: date) -> dict[str, dict]:
         """Return available daily wellness values keyed by their local date."""
