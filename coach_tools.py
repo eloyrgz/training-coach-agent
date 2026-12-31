@@ -116,6 +116,20 @@ def compare_periods(start_a: str, end_a: str, start_b: str, end_b: str, activity
 
 
 @tool
+def compare_longitudinal_performance(start_a: str, end_a: str, start_b: str, end_b: str, activity_type: str) -> dict:
+    """Compare candidate sessions in two non-overlapping date periods (YYYY-MM-DD).
+
+    activity_type is Run, TrailRun, Ride or MountainBikeRide. Returns matched
+    observations, exclusions and limitations; HR quality and workout type are
+    unknown, so matches and speed/HR are not proof of fitness improvement.
+    """
+    try:
+        return memory.compare_longitudinal_performance(start_a, end_a, start_b, end_b, activity_type)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
 def get_streak() -> dict:
     """Current training streak and longest historical streak in consecutive days."""
     return memory.get_streak()
@@ -693,6 +707,7 @@ ALL_TOOLS = [
     get_sport_breakdown,
     get_rest_days,
     compare_periods,
+    compare_longitudinal_performance,
     get_streak,
     add_training_note,
     get_scheduled_workouts,

@@ -421,6 +421,28 @@ comparisons misleading. No new derived metric is stored. Those metrics, raw stre
 original activity files remain in Intervals.icu and are fetched only by detailed analysis.
 Do not run a historical sync against production as part of this change.
 
+#### Longitudinal performance report
+
+`compare_longitudinal_performance` is available to the chat agent and stdio MCP
+clients. Pass `start_a`, `end_a`, `start_b`, `end_b` as inclusive `YYYY-MM-DD`
+dates and `activity_type` as `Run`, `TrailRun`, `Ride`, or `MountainBikeRide`.
+Periods must not overlap and may each cover at most 366 days. B is compared with A.
+All non-deleted stored activities for that sport and each period are considered.
+The report lists each included or excluded activity, reasons, sample size, matched
+pairs, units and observed changes. It matches each session at most once using
+duration (within 20% of the longer session), average HR (5 bpm), and elevation
+gain per km (10 m/km); these are heuristic candidate matches, not proof of
+equivalent workouts. Names suggesting intervals are excluded, but other interval
+workouts cannot be reliably identified from the stored summaries.
+
+HR sensor source and reliability are unknown, even when a recording device is
+known. Route, actual surface, gradient profile, conditions, and workout type
+are not established by sport or elevation gain. Speed/HR is only a rough
+descriptive proxy; the report cannot establish improved fitness or causation.
+Stored historical summaries do not support cadence, HR at comparable external
+effort, or longitudinal HR drift/decoupling. Individual stream-based analysis
+remains separate; this report makes no live Intervals.icu requests or writes.
+
 #### Wellness sync diagnostics
 
 Apply `sql/proactive_notifications.sql` on existing databases before running the updated sync.
