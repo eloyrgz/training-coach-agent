@@ -673,6 +673,87 @@ def analyze_activity(
 
 
 @tool
+def create_sports_equipment(
+    name: str, model: Optional[str] = None, usage_type: Optional[str] = None,
+    intervals_gear_id: Optional[str] = None,
+) -> dict:
+    """Create one individual item or shoe pair. Only use an Intervals gear ID explicitly provided
+    by the user or returned by a tool; never guess one. Model and intended use are optional."""
+    try:
+        return memory.create_equipment(name, model, usage_type, intervals_gear_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def update_sports_equipment(
+    equipment_id: int, name: Optional[str] = None, model: Optional[str] = None,
+    usage_type: Optional[str] = None, intervals_gear_id: Optional[str] = None,
+) -> dict:
+    """Update an identified item's name, model, usage type or known Intervals gear ID.
+    Omitted fields are preserved. Never guess a gear ID."""
+    try:
+        return memory.update_equipment(equipment_id, name, model, usage_type, intervals_gear_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def set_sports_equipment_status(equipment_id: int, status: str) -> dict:
+    """Set an identified equipment item to active or retired. Retirement preserves its history."""
+    try:
+        return memory.set_equipment_status(equipment_id, status)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def assign_sports_equipment(activity_id: str, equipment_id: int) -> dict:
+    """Assign or correct one item for an identified activity. Only call after explicit user request.
+    The manual assignment overrides the Intervals gear ID locally without changing it upstream."""
+    try:
+        return memory.assign_equipment(activity_id, equipment_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def clear_sports_equipment_assignment(activity_id: str) -> dict:
+    """Mark the equipment for an identified activity as unknown on explicit user request.
+    This locally overrides even an imported ID without deleting that upstream observation."""
+    try:
+        return memory.clear_equipment_assignment(activity_id)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def record_equipment_feedback(
+    activity_id: str, discomfort: Optional[int] = None, location: Optional[str] = None,
+    context: Optional[str] = None, terrain: Optional[str] = None,
+    intensity: Optional[str] = None,
+) -> dict:
+    """Record user-provided feedback for an identified activity. Discomfort is 0-10: zero means
+    explicitly no discomfort, null means unknown. Only supply fields the user stated; omitted
+    fields preserve prior feedback. Existing activity notes are not modified."""
+    try:
+        return memory.save_equipment_feedback(activity_id, discomfort, location, context, terrain, intensity)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def compare_sports_equipment(equipment_ids: Optional[list[int]] = None) -> dict:
+    """List equipment and compare assigned activities, mileage, time and user-reported feedback.
+    Optional equipment IDs select items; omit for all. Includes activity notes and sample sizes.
+    Associations are not diagnoses or proof of causation; unknown discomfort is not zero."""
+    try:
+        return memory.equipment_report(equipment_ids)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
 def get_medical_background() -> list:
     """Get the athlete's stored medical background (prior injuries, surgeries, chronic conditions).
     Use when the user asks about their injury history, medical conditions, or when providing injury advice."""
@@ -701,5 +782,12 @@ ALL_TOOLS = [
     compare_planned_vs_actual,
     analyze_activity,
     log_rpe,
+    create_sports_equipment,
+    update_sports_equipment,
+    set_sports_equipment_status,
+    assign_sports_equipment,
+    clear_sports_equipment_assignment,
+    record_equipment_feedback,
+    compare_sports_equipment,
     get_medical_background,
 ]
