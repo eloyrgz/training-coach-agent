@@ -191,7 +191,7 @@ def _check_auth(authorization: str | None):
 
 
 def _run_sync(days: int):
-    pipeline = build_pipeline_from_env()
+    pipeline = build_pipeline_from_env(generate_embeddings=False)
     try:
         pipeline.sync_activities(days_back=days)
     finally:

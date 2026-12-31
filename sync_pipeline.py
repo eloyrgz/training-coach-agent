@@ -235,12 +235,27 @@ class TrainingDataPipeline:
                 
                 # 2. Extract subjective logs for context
                 notes = act.get('developer_text') or act.get('description')
-                if notes:
-                    cur.execute("SELECT id FROM injury_logs WHERE activity_id = %s", (activity_id,))
-                    if not cur.fetchone():
+                extra_description = act.get('description') if act.get('developer_text') else None
+                for log_type, text in (('workout_note', notes), ('workout_description', extra_description)):
+                    if not text:
+                        continue
+                    cur.execute(
+                        "SELECT id, original_text FROM injury_logs WHERE activity_id = %s AND log_type = %s ORDER BY id LIMIT 1",
+                        (activity_id, log_type),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
                         cur.execute(
-                            "INSERT INTO injury_logs (activity_id, log_date, log_type, original_text) VALUES (%s, %s, 'workout_note', %s);",
-                            (activity_id, act_date, notes)
+                            """UPDATE injury_logs SET
+                               embedding = CASE WHEN original_text IS DISTINCT FROM %s THEN NULL ELSE embedding END,
+                               original_text = %s, log_date = %s
+                               WHERE id = %s AND (original_text IS DISTINCT FROM %s OR log_date IS DISTINCT FROM %s::date)""",
+                            (text, text, act_date, existing[0], text, act_date),
+                        )
+                    else:
+                        cur.execute(
+                            "INSERT INTO injury_logs (activity_id, log_date, log_type, original_text) VALUES (%s, %s, %s, %s);",
+                            (activity_id, act_date, log_type, text),
                         )
             
             self.db_conn.commit()
@@ -508,8 +523,8 @@ class TrainingDataPipeline:
             for row_id, text in pending_rows:
                 vector = self.encoder.encode(text).tolist()
                 cur.execute(
-                    "UPDATE injury_logs SET embedding = %s WHERE id = %s;",
-                    (str(vector), row_id)
+                    "UPDATE injury_logs SET embedding = %s WHERE id = %s AND embedding IS NULL AND original_text = %s;",
+                    (str(vector), row_id, text)
                 )
             self.db_conn.commit()
             print("All vector embeddings updated in Supabase.")

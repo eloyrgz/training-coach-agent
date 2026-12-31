@@ -193,7 +193,7 @@ async def sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.chat.send_action(ChatAction.TYPING)
 
     def _run_sync():
-        pipeline = build_pipeline_from_env()
+        pipeline = build_pipeline_from_env(generate_embeddings=False)
         pipeline.sync_activities(days_back=days)
         pipeline.close()
 

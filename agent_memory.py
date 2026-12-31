@@ -68,6 +68,13 @@ class SupabaseAgentMemory:
                     self.encoder = SentenceTransformer("all-MiniLM-L6-v2")
         return self.encoder.encode(text).tolist()
 
+    def search_notes(self, query, start_date=None, end_date=None, note_type=None,
+                     activity_id=None, limit=10, *, active_only=False):
+        from note_search import search
+
+        return search(self.conn, query, start_date, end_date, note_type, activity_id, limit,
+                      active_only=active_only)
+
     def semantic_search(
         self,
         table: str,
@@ -102,27 +109,17 @@ class SupabaseAgentMemory:
             return []
 
     def get_injury_context(self, user_query: str, threshold: float = 0.3, limit: int = 3):
-        """Semantic search over injury_logs using pgvector cosine similarity."""
-        rows = self.semantic_search(
-            table="injury_logs",
-            embedding_column="embedding",
-            text_query=user_query,
-            select_columns="log_date::text as date, original_text as text",
-            threshold=threshold,
-            limit=limit,
-            extra_where="("
-                "log_type <> 'workout_note' OR activity_id IS NULL "
-                "OR EXISTS (SELECT 1 FROM training_metrics "
-                "WHERE training_metrics.activity_id = injury_logs.activity_id "
-                "AND training_metrics.is_deleted = false))",
-        )
+        """Return note context without loading an embedding model in the agent."""
+        rows = self.search_notes(user_query, limit=limit, active_only=True)["results"]
         return [
             {
-                "date": row["date"][:10] if row["date"] else "N/A",
+                "date": row["note_date"] or "N/A",
                 "text": row["text"],
-                "similarity": round(float(row["similarity"]), 3),
+                **({"similarity": round(float(row["similarity"]), 3)}
+                   if "similarity" in row else {}),
             }
             for row in rows
+            if "similarity" not in row or float(row["similarity"]) >= threshold
         ]
 
     def get_latest_metrics(self):
@@ -930,10 +927,25 @@ class SupabaseAgentMemory:
             self.conn.rollback()
             return {"status": "error", "detail": str(e)}
 
-    def add_medical_background(self, text: str):
+    def link_training_note(self, note_id, activity_id: str) -> bool:
+        """Record the exact activity receiving a saved chat note."""
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """UPDATE injury_logs SET activity_id = %s
+                       WHERE id = %s AND log_type = 'chat_note' AND activity_id IS NULL""",
+                    (activity_id, note_id),
+                )
+                return cur.rowcount == 1
+        except Exception as error:
+            print(f"⚠️ Error linking training note to activity: {error}")
+            self.conn.rollback()
+            return False
+
+    def add_medical_background(self, text: str, *, generate_embedding: bool = False):
         """Insert a medical background entry into injury_logs with log_type='medical_background'."""
         try:
-            vector = self.encode(text)
+            vector = str(self.encode(text)) if generate_embedding else None
             with self._cursor() as cur:
                 cur.execute(
                     """
@@ -941,7 +953,7 @@ class SupabaseAgentMemory:
                     VALUES (NOW()::date, 'medical_background', %s, %s::vector)
                     RETURNING id;
                     """,
-                    (text, str(vector)),
+                    (text, vector),
                 )
                 new_id = cur.fetchone()["id"]
                 self.conn.commit()

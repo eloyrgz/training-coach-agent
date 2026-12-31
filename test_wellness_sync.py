@@ -184,6 +184,41 @@ def activity(activity_id):
     }
 
 
+def test_activity_sync_preserves_both_note_fields_and_invalidates_only_edits():
+    pipeline = make_activity_pipeline([], {})
+    notes = {}
+
+    class NoteCursor(FakeActivityCursor):
+        def execute(self, query, params=()):
+            if "SELECT id, original_text FROM injury_logs" in query:
+                row = notes.get(tuple(params))
+                self.rows = [(row["id"], row["text"])] if row else []
+            elif "INSERT INTO injury_logs" in query:
+                activity_id, note_date, log_type, text = params
+                notes[(activity_id, log_type)] = {
+                    "id": len(notes) + 1, "date": note_date, "text": text, "embedding": "vector",
+                }
+            elif "UPDATE injury_logs" in query:
+                text, _, note_date, row_id, _, _ = params
+                row = next(item for item in notes.values() if item["id"] == row_id)
+                if row["text"] != text:
+                    row["embedding"] = None
+                row.update(text=text, date=note_date)
+            else:
+                super().execute(query, params)
+
+    pipeline.db_conn.cursor_instance = NoteCursor(pipeline.db_conn)
+    record = {**activity("123"), "developer_text": "  original  ", "description": "separate description"}
+    pipeline._store_activities([record])
+    assert notes[("123", "workout_note")]["text"] == "  original  "
+    assert notes[("123", "workout_description")]["text"] == "separate description"
+    pipeline._store_activities([record])
+    assert notes[("123", "workout_note")]["embedding"] == "vector"
+    pipeline._store_activities([{**record, "developer_text": "edited"}])
+    assert notes[("123", "workout_note")]["embedding"] is None
+    assert notes[("123", "workout_description")]["embedding"] == "vector"
+
+
 class SqliteActivityCursor:
     def __init__(self, connection):
         self.cursor = connection.cursor()
@@ -760,7 +795,7 @@ def test_pending_embeddings_load_model_once(monkeypatch):
 
     assert models == ["all-MiniLM-L6-v2"]
     assert [params for query, params in updates if query.startswith("UPDATE")] == [
-        ("[0.25]", 1), ("[0.25]", 1),
+        ("[0.25]", 1, "note"), ("[0.25]", 1, "note"),
     ]
 
 
