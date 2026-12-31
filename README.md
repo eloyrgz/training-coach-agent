@@ -358,6 +358,43 @@ is recomputed when either fitness or fatigue is supplied and both values are ava
 Null metrics cannot clear stored values without a distinct upstream clearing signal. Run
 a sync over the desired historical range to refresh edited activities.
 
+#### Historical activity metrics
+
+Apply `sql/activity_coaching_metrics.sql` before deploying the expanded sync. The nullable
+columns store only Intervals.icu activity-summary fields: `recording_device` (`device_name`),
+`elapsed_time_seconds` (seconds), `total_elevation_loss_meters` (meters),
+`average_speed_mps` (meters/second), and `max_hr_bpm` (beats/minute). The public
+[Intervals.icu API schema](https://intervals.icu/api/v1/docs) exposes these fields on its
+`Activity` response; the repository's `activity_analysis.py` already formats elapsed time,
+elevation loss, and speed in those units and identifies heart rate values in bpm. The API
+schema does not require these fields. Missing and null values preserve stored values, while
+explicit zero is saved. The normal sync reads them from bulk activity summaries and does not
+fetch streams for historical rows. `backfill_activity_coaching_metrics(start_date, end_date)`
+is an idempotent, fill-only backfill: it updates only null new columns on existing,
+non-deleted rows, without changing other activity data or reconciling deletions. Run it only
+with a staging/test database; this change does not execute a historical backfill.
+
+```python
+from datetime import date
+from sync_pipeline import build_pipeline_from_env
+
+pipeline = build_pipeline_from_env(generate_embeddings=False)
+try:
+    pipeline.backfill_activity_coaching_metrics(date(2024, 1, 1), date(2024, 12, 31))
+finally:
+    pipeline.close()
+```
+
+Only these five new direct fields are persisted. `device_name` identifies the recording
+device, not an HR sensor or sensor type; an unknown source stays unknown. The API schema lists
+cadence, stride, threshold HR, intensity, HR recovery, TRIMP, and zone fields but does not
+specify enough units, sport-applicability, or quality semantics to persist them safely. Power
+is present on interval records, not as an activity-summary field. HR drift and aerobic
+decoupling remain on-demand stream analyses; intervals and variable terrain can make those
+comparisons misleading. No new derived metric is stored. Those metrics, raw streams, and
+original activity files remain in Intervals.icu and are fetched only by detailed analysis.
+Do not run a historical sync against production as part of this change.
+
 #### Wellness sync diagnostics
 
 Apply `sql/proactive_notifications.sql` on existing databases before running the updated sync.

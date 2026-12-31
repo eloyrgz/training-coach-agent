@@ -130,7 +130,9 @@ class SupabaseAgentMemory:
         query = """
         SELECT 
             activity_name, activity_type, distance_meters, 
-            moving_time_seconds, elevation_gain_meters, rpe, 
+            moving_time_seconds, elapsed_time_seconds, elevation_gain_meters,
+            total_elevation_loss_meters, average_speed_mps, max_hr_bpm,
+            recording_device, rpe,
             icu_load, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE is_deleted = false
@@ -238,7 +240,9 @@ class SupabaseAgentMemory:
         query = """
         SELECT
             activity_id, activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elevation_gain_meters, calories,
+            distance_meters, moving_time_seconds, elapsed_time_seconds,
+            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
+            max_hr_bpm, recording_device, calories,
             rpe, icu_load, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE activity_id = %s AND is_deleted = false
@@ -480,7 +484,9 @@ class SupabaseAgentMemory:
         query = f"""
         SELECT
             activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elevation_gain_meters, calories,
+            distance_meters, moving_time_seconds, elapsed_time_seconds,
+            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
+            max_hr_bpm, recording_device, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE is_deleted = false
@@ -502,7 +508,9 @@ class SupabaseAgentMemory:
         base_query = f"""
         SELECT
             activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elevation_gain_meters, calories,
+            distance_meters, moving_time_seconds, elapsed_time_seconds,
+            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
+            max_hr_bpm, recording_device, calories,
             rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
         FROM training_metrics
         WHERE activity_date::date BETWEEN %s AND %s
