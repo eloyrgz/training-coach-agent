@@ -59,6 +59,136 @@ class SupabaseAgentMemory:
             self.conn = self._new_connection()
         return self.conn.cursor()
 
+    def create_sports_goal(self, values: dict) -> dict:
+        from psycopg2.extras import Json
+
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """INSERT INTO sports_goals
+                       (title, goal_type, priority, target_date, target_metrics, notes)
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       RETURNING *""",
+                    (values["title"], values["goal_type"], values["priority"],
+                     values["target_date"], Json(values["target_metrics"]), values["notes"]),
+                )
+                return dict(cur.fetchone())
+        except psycopg2.errors.UniqueViolation as error:
+            raise ValueError("A goal with this title and date already exists, including closed goals.") from error
+
+    def update_sports_goal(self, goal_id: int, changes: dict) -> dict | None:
+        from psycopg2.extras import Json
+
+        allowed = {"title", "goal_type", "priority", "target_date", "target_metrics", "notes", "status"}
+        if not changes or not changes.keys() <= allowed:
+            raise ValueError("Invalid goal changes.")
+        columns = list(changes)
+        values = [Json(changes[key]) if key == "target_metrics" else changes[key] for key in columns]
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    f"UPDATE sports_goals SET {', '.join(key + ' = %s' for key in columns)}, "
+                    "updated_at = now() WHERE id = %s RETURNING *",
+                    (*values, goal_id),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+        except psycopg2.errors.UniqueViolation as error:
+            raise ValueError("A goal with this title and date already exists, including closed goals.") from error
+
+    def list_sports_goals(self, include_closed: bool = False) -> list[dict]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM sports_goals WHERE (%s OR status = 'open') "
+                "ORDER BY CASE priority WHEN 'principal' THEN 0 ELSE 1 END, "
+                "target_date ASC NULLS LAST, id",
+                (include_closed,),
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+    def get_sports_goal(self, goal_id: int) -> dict | None:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM sports_goals WHERE id = %s", (goal_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def link_sports_goal(self, goal_id: int, kind: str, reference: str | int) -> bool:
+        schema = os.getenv("PLAN_GEN_SCHEMA", "plan_gen")
+        if not _SAFE_IDENTIFIER.fullmatch(schema):
+            raise ValueError("Invalid PLAN_GEN_SCHEMA.")
+        if kind == "activity":
+            query = """INSERT INTO sports_goal_activities (goal_id, activity_id)
+                SELECT g.id, a.activity_id FROM sports_goals g
+                JOIN training_metrics a ON a.activity_id = %s AND a.is_deleted = false
+                WHERE g.id = %s AND g.status = 'open'
+                ON CONFLICT DO NOTHING"""
+        elif kind == "plan":
+            query = f"""INSERT INTO sports_goal_plans (goal_id, plan_id)
+                SELECT g.id, p.id FROM sports_goals g
+                JOIN "{schema}".plan_instances p ON p.id = %s
+                WHERE g.id = %s AND g.status = 'open'
+                ON CONFLICT DO NOTHING"""
+        else:
+            raise ValueError("Invalid link kind.")
+        with self._cursor() as cur:
+            cur.execute(query, (reference, goal_id))
+            if cur.rowcount:
+                return True
+            table, column = (("sports_goal_activities", "activity_id") if kind == "activity"
+                             else ("sports_goal_plans", "plan_id"))
+            source = ("training_metrics source ON source.activity_id = l.activity_id AND source.is_deleted = false"
+                      if kind == "activity" else f'"{schema}".plan_instances source ON source.id = l.plan_id')
+            cur.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {table} l JOIN sports_goals g ON g.id = l.goal_id "
+                f"JOIN {source} "
+                f"WHERE l.goal_id = %s AND l.{column} = %s AND g.status = 'open') AS linked",
+                (goal_id, reference),
+            )
+            return cur.fetchone()["linked"]
+
+    def get_sports_goal_evidence(self, goal_id: int) -> dict:
+        schema = os.getenv("PLAN_GEN_SCHEMA", "plan_gen")
+        if not _SAFE_IDENTIFIER.fullmatch(schema):
+            raise ValueError("Invalid PLAN_GEN_SCHEMA.")
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT l.activity_id, a.activity_date::text, a.activity_name, a.activity_type,
+                          a.distance_meters, a.moving_time_seconds, a.elevation_gain_meters,
+                          (a.activity_id IS NOT NULL) AS available
+                   FROM sports_goal_activities l
+                   LEFT JOIN training_metrics a ON a.activity_id = l.activity_id AND a.is_deleted = false
+                   WHERE l.goal_id = %s ORDER BY a.activity_date DESC NULLS LAST, l.activity_id""",
+                (goal_id,),
+            )
+            activities = [dict(row) for row in cur.fetchall()]
+            cur.execute("SELECT plan_id FROM sports_goal_plans WHERE goal_id = %s ORDER BY plan_id", (goal_id,))
+            ids = [row["plan_id"] for row in cur.fetchall()]
+            if not ids:
+                return {"activities": activities, "plans": []}
+            cur.execute(
+                f"""SELECT l.plan_id, p.athlete_label, p.race_distance_km,
+                           p.available_weeks, p.target_weekly_hours, (p.id IS NOT NULL) AS available
+                    FROM sports_goal_plans l LEFT JOIN "{schema}".plan_instances p ON p.id = l.plan_id
+                    WHERE l.goal_id = %s ORDER BY l.plan_id""",
+                (goal_id,),
+            )
+            plans = [dict(row) for row in cur.fetchall()]
+        return {"activities": activities, "plans": plans}
+
+    def unlink_sports_goal(self, goal_id: int, kind: str, reference: str | int) -> bool:
+        if kind == "activity":
+            table, column = "sports_goal_activities", "activity_id"
+        elif kind == "plan":
+            table, column = "sports_goal_plans", "plan_id"
+        else:
+            raise ValueError("Invalid link kind.")
+        with self._cursor() as cur:
+            cur.execute(
+                f"DELETE FROM {table} WHERE goal_id = %s AND {column} = %s",
+                (goal_id, reference),
+            )
+            return cur.rowcount > 0
+
     def encode(self, text: str) -> list[float]:
         if self.encoder is None:
             with self._encoder_lock:
@@ -483,7 +613,7 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         query = f"""
         SELECT
-            activity_date::text, activity_name, activity_type,
+            activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
             max_hr_bpm, recording_device, calories,
@@ -507,7 +637,7 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         base_query = f"""
         SELECT
-            activity_date::text, activity_name, activity_type,
+            activity_id, activity_date::text, activity_name, activity_type,
             distance_meters, moving_time_seconds, elapsed_time_seconds,
             elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
             max_hr_bpm, recording_device, calories,

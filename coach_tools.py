@@ -7,10 +7,104 @@ from agent_memory import SupabaseAgentMemory
 from activity_analysis import STREAM_TYPES, fetch_activity_data, is_valid_activity_id, summarize_activity
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
 from workout_comparison import compare_steps
+from goal_tracking import goal_conflicts, goal_progress, validate_goal_changes
 
 load_dotenv(override=True)
 
 memory = SupabaseAgentMemory()
+
+
+@tool
+def create_sports_goal(
+    title: str, goal_type: str, priority: str = "secondary",
+    target_date: Optional[str] = None, target_metrics: Optional[dict] = None,
+    notes: Optional[str] = None,
+) -> dict:
+    """Create an explicitly requested sports goal. Date and plan are optional.
+
+    priority is principal or secondary; target_metrics maps metric names to
+    objects with numeric value and unit, e.g. {"distance": {"value": 42, "unit": "km"}}.
+    Same case-insensitive title and date, including no date and closed goals, is a duplicate.
+    """
+    try:
+        values = validate_goal_changes({
+            "title": title, "goal_type": goal_type, "priority": priority,
+            "target_date": target_date, "target_metrics": target_metrics if target_metrics is not None else {},
+            "notes": notes,
+        })
+        return memory.create_sports_goal(values)
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def edit_sports_goal(goal_id: int, changes: dict) -> dict:
+    """Edit specified goal fields only. Use null to clear target_date or notes.
+
+    Supported fields: title, goal_type, priority, target_date, target_metrics,
+    notes. target_metrics replaces the existing metric object. Closing uses close_sports_goal.
+    """
+    try:
+        values = validate_goal_changes(changes)
+        return memory.update_sports_goal(goal_id, values) or {"error": "Goal not found."}
+    except ValueError as error:
+        return {"error": str(error)}
+
+
+@tool
+def close_sports_goal(goal_id: int) -> dict:
+    """Close the requested goal without deleting its details or associations."""
+    return memory.update_sports_goal(goal_id, {"status": "closed"}) or {"error": "Goal not found."}
+
+
+@tool
+def list_sports_goals(include_closed: bool = False) -> dict:
+    """List goals and possible same-date conflicts; closed goals are optional."""
+    goals = memory.list_sports_goals(include_closed)
+    return {"goals": goals, "possible_conflicts": goal_conflicts(goals)}
+
+
+@tool
+def link_sports_goal(goal_id: int, kind: str, reference: str) -> dict:
+    """Explicitly link an open goal to an existing local activity or generated plan.
+
+    kind is activity or plan; reference is an activity ID or numeric plan ID.
+    Repeated links are idempotent. No calendar or external account is modified.
+    """
+    if kind not in ("activity", "plan") or not isinstance(reference, str) or not reference.strip():
+        return {"error": "Supply kind activity or plan and a reference ID."}
+    reference = reference.strip()
+    if kind == "plan":
+        if not reference.isascii() or not reference.isdigit() or int(reference) < 1:
+            return {"error": "Plan ID must be a positive integer."}
+        reference = int(reference)
+    if not memory.link_sports_goal(goal_id, kind, reference):
+        return {"error": "Open goal or referenced local record not found."}
+    return {"goal_id": goal_id, "kind": kind, "reference": reference, "linked": True}
+
+
+@tool
+def unlink_sports_goal(goal_id: int, kind: str, reference: str) -> dict:
+    """Remove an explicitly requested activity or plan association, not the underlying record."""
+    if kind not in ("activity", "plan") or not isinstance(reference, str) or not reference.strip():
+        return {"error": "Supply kind activity or plan and a reference ID."}
+    reference = reference.strip()
+    if kind == "plan":
+        if not reference.isascii() or not reference.isdigit() or int(reference) < 1:
+            return {"error": "Plan ID must be a positive integer."}
+        reference = int(reference)
+    if not memory.unlink_sports_goal(goal_id, kind, reference):
+        return {"error": "Goal association not found."}
+    return {"goal_id": goal_id, "kind": kind, "reference": reference, "linked": False}
+
+
+@tool
+def get_sports_goal_progress(goal_id: int) -> dict:
+    """Show explicitly linked observed activities, plans, gaps and limitations; no readiness estimate."""
+    goal = memory.get_sports_goal(goal_id)
+    if not goal:
+        return {"error": "Goal not found."}
+    return goal_progress(goal, memory.get_sports_goal_evidence(goal_id))
 
 
 @tool
@@ -683,6 +777,13 @@ def get_medical_background() -> list:
 
 
 ALL_TOOLS = [
+    create_sports_goal,
+    edit_sports_goal,
+    close_sports_goal,
+    list_sports_goals,
+    link_sports_goal,
+    unlink_sports_goal,
+    get_sports_goal_progress,
     get_latest_metrics,
     query_activities,
     query_wellness,

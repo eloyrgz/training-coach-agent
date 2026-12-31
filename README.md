@@ -166,6 +166,28 @@ appearing as empty data. The calling model can combine this data with
 training tools for recovery comparisons.
 The same `query_wellness` tool is available to stdio MCP clients via `mcp_server.py`.
 
+### Sports Goals
+
+Apply `sql/sports_goals.sql` manually to the coach Postgres database before using
+the goal tools; it creates RLS-enabled tables and does not change existing data.
+Ask the coach to create, edit, list or close a sports goal. Goals can be
+competitive or non-competitive, have `principal` or `secondary` priority, and
+need neither a target date nor a plan. Optional numeric targets use named
+values and units, for example `{"distance": {"value": 42, "unit": "km"}}`.
+Titles are unique case-insensitively for the same date (including no date);
+closed goals retain their identity. Editing replaces the target-metrics object;
+dates and notes can be cleared.
+
+Use the activity ID returned by `query_activities` or plan ID from `list_plans`
+to explicitly link a goal; links can also be removed and repeated links do not
+duplicate records. These operations only change coach database goal records,
+not the Intervals.icu account or calendar. Progress displays linked, locally
+synced activities and plans, including missing/deleted references, and reports
+data gaps. It does not infer plan adherence, goal completion, readiness,
+predictions or unavailable metrics. Same-date goals are flagged as *possible*
+conflicts, not proven schedule conflicts. The coach considers stored goals
+when discussing training, without assuming availability or requiring a plan.
+
 ### Schedule a Running Library Workout
 
 Ask the coach, for example: "Find a foundation run under 45 minutes" or
