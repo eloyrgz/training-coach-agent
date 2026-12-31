@@ -179,9 +179,19 @@ def test_mcp_registration_and_forwarding(monkeypatch):
     coach_module.compare_longitudinal_performance = types.SimpleNamespace(
         invoke=lambda args: calls.append(args) or {"pair_count": 0}
     )
+    coach_module.memory = types.SimpleNamespace(
+        get_operational_diagnostics_snapshot=lambda: {"activity": {}}
+    )
     monkeypatch.setitem(sys.modules, "coach_tools", coach_module)
     spec = importlib.util.spec_from_file_location("performance_mcp_test", Path(__file__).with_name("mcp_server.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    diagnostic_calls = []
+    monkeypatch.setattr(
+        module.operational_diagnostics, "diagnose_snapshot",
+        lambda snapshot: diagnostic_calls.append(snapshot) or {"status": "ok"},
+    )
     assert module.server.tools["compare_longitudinal_performance"](*ARGS) == {"pair_count": 0}
     assert calls == [dict(zip(("start_a", "end_a", "start_b", "end_b", "activity_type"), ARGS))]
+    assert module.server.tools["get_operational_diagnostics"]() == {"status": "ok"}
+    assert diagnostic_calls == [{"activity": {}}]

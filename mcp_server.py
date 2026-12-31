@@ -5,6 +5,8 @@ from typing import Optional
 from mcp.server.fastmcp import FastMCP
 
 import plan_tools
+import operational_diagnostics
+from coach_tools import memory
 
 
 server = FastMCP("Training Coach")
@@ -25,6 +27,13 @@ def compare_longitudinal_performance(
         "start_a": start_a, "end_a": end_a, "start_b": start_b,
         "end_b": end_b, "activity_type": activity_type,
     })
+
+
+@server.tool()
+def get_operational_diagnostics() -> dict:
+    """Read local sync, wellness, webhook, and notification health without upstream calls."""
+    snapshot = memory.get_operational_diagnostics_snapshot()
+    return operational_diagnostics.diagnose_snapshot(snapshot)
 
 
 @server.tool()
