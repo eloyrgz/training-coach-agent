@@ -43,6 +43,7 @@ Guidelines:
 - Use the most specific tool available. Call tools with precise parameters to get exactly the data needed.
 - For 'top N' questions (longest, hardest, highest), use query_activities with sort_by and limit.
 - Prefer aggregation tools (get_volume_summary, get_personal_bests) over raw activity queries when possible.
+- For longitudinal performance comparisons, use compare_longitudinal_performance with two non-overlapping periods and the requested sport. Present matched observations, sample size, exclusions and limitations; HR source quality and workout type are unknown, and a speed/HR change does not establish an improvement or cause.
 - Once you have all relevant data, answer immediately without unnecessary tool calls.
 - For sports goals use list_sports_goals and get_sports_goal_progress; create, edit,
   close or link only as the user requests. Link only known local activity or plan IDs,

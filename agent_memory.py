@@ -662,6 +662,27 @@ class SupabaseAgentMemory:
             print(f"⚠️ Error fetching activities in range from Supabase: {e}")
             return []
 
+    def compare_longitudinal_performance(self, start_a: str, end_a: str, start_b: str, end_b: str, activity_type: str) -> dict:
+        """Compare all stored, non-deleted activity summaries in two periods."""
+        from longitudinal_analysis import compare_activity_summaries, validate_request
+
+        validate_request(start_a, end_a, start_b, end_b, activity_type)
+        query = """
+        SELECT activity_id, activity_date::text, activity_name, activity_type,
+               distance_meters, moving_time_seconds, elevation_gain_meters,
+               average_speed_mps, average_hr
+        FROM training_metrics
+        WHERE activity_date::date BETWEEN %s AND %s
+          AND activity_type = %s AND is_deleted = false
+        ORDER BY activity_date, activity_id;
+        """
+        with self._cursor() as cur:
+            cur.execute(query, (start_a, end_a, activity_type))
+            rows_a = [dict(row) for row in cur.fetchall()]
+            cur.execute(query, (start_b, end_b, activity_type))
+            rows_b = [dict(row) for row in cur.fetchall()]
+        return compare_activity_summaries(rows_a, rows_b, start_a, end_a, start_b, end_b, activity_type)
+
     def create_equipment(self, name, model=None, usage_type=None, intervals_gear_id=None):
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Equipment name is required")
