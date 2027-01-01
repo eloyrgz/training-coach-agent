@@ -525,6 +525,30 @@ is recomputed when either fitness or fatigue is supplied and both values are ava
 Null metrics cannot clear stored values without a distinct upstream clearing signal. Run
 a sync over the desired historical range to refresh edited activities.
 
+#### Private feature migrations
+
+The metrics, adaptive proposals, sports equipment, sports goals, and optional note
+embedding migration scripts each run in a transaction. They enable RLS on their
+private tables and revoke table, column, and owned-sequence privileges from
+`PUBLIC`, `anon`, and `authenticated` (when those roles exist), including inherited
+default grants. They fail rather than commit if a client role still has effective
+access through another role. Rerunning them removes any such client grants again;
+these scripts do not set up client-facing policies or alter global default privileges.
+
+Run each migration as the owner of its existing tables and sequences, or a role
+permitted to alter them and revoke their grants. The application database role must
+own the objects, bypass RLS, or otherwise have separately configured RLS policies and
+table/sequence privileges. Check that access before deployment; migration scripts
+do not grant application roles access. Do not wrap these scripts inside another
+transaction: each script controls its own transaction boundary.
+
+For the optional PostgreSQL integration test, use a **dedicated disposable local
+cluster** with pgvector and a database named `training_coach_acl_test`; the test
+creates cluster roles and tables. Set `TRAINING_COACH_DISPOSABLE_POSTGRES_DSN`
+to its localhost connection string and `TRAINING_COACH_DISPOSABLE_POSTGRES_CONFIRMED=1`,
+then run `pytest -q test_private_migrations_postgres.py`. Never point this test at
+a shared or production server.
+
 #### Historical activity metrics
 
 Apply `sql/activity_coaching_metrics.sql` before deploying the expanded sync. Existing
