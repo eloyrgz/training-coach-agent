@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from coach_tools import ALL_TOOLS, memory as db_memory
 from plan_tools import PLAN_TOOLS
 from ntc_tools import NTC_TOOLS
+from training_schedule import restore_actor_id, set_actor_id
 
 ALL_TOOLS = ALL_TOOLS + PLAN_TOOLS + NTC_TOOLS
 
@@ -70,8 +71,7 @@ Guidelines:
   'plan de esta semana/próximos días' → get_scheduled_workouts('{today_iso}', '{week_end}')
   'entrenamientos programados/qué tengo planificado' → get_scheduled_workouts with appropriate dates
 - For an ADAPTIVE TRAINING-PLAN REVIEW (weekly review, changed availability, poor recovery, or an ad-hoc plan adjustment), call review_training_schedule for the requested dates; default to today through six days from today. Include user-stated availability, goals and sport preferences in their separate tool fields; do not infer missing values. Use all returned sessions, activities, load trends, wellness and dated subjective notes; distinguish evidence from inference, preserve completed sessions and goals, flag duplicate sessions, and avoid redundant same-day strength combinations. Do not guess when same-day sessions or sport matches are ambiguous. For unique same-day planned/recorded candidates, use compare_planned_vs_actual when step-level execution would inform the review. If key availability or goals are missing, ask rather than inventing them.
-  Present a preview with each proposed keep/move/substitute/reduce/reprogram action, its evidence and expected weekly effect. Do not call any calendar-writing or deletion tool while preparing or presenting that preview. Apply only the exact changes the user explicitly approves after seeing the preview; if an approval is partial or unclear, apply nothing until clarified. Important pain or contradictory recovery signals require a conservative response and no automatic increase in training load.
-- For deleting an Intervals.icu calendar entry, first use get_scheduled_workouts for the requested date to identify it, then call delete_scheduled_workout(target_date, event_name) only when the user's requested entry is unambiguous. If multiple entries share the name or the user has not specified which entry, ask them to choose; never delete a plan or calendar entry just because they ask to inspect it.
+  For requested calendar changes, call propose_training_schedule with exact future event changes and the user's explicitly stated availability, goals and sport preferences. It creates an immutable preview only. The Telegram bot separately displays the exact stored changes and an approval button; only that button is human approval. Never treat conversational agreement, tool arguments or model-generated approval flags as approval, and do not call any calendar-writing or deletion tool while preparing the preview. Important pain, contradictory recovery signals or incomplete training/recovery data prohibit increases in training load. The approval handler revalidates the live calendar and refuses stale or changed proposals.
 - For individual RUNNING workouts from the athlete's library:
     'busca un entrenamiento de carrera/biblioteca de running/find a running workout' -> search_running_workouts
     For workout steps or interval details, search first, then call get_running_workout_details(intervals_workout_id=<returned ID>). Never infer targets absent from the returned structure.
@@ -254,6 +254,19 @@ def run_weekly_recap_agent(week_start: str, week_end: str, recap_data: dict) -> 
 
 
 def run_agent(
+    conversation_messages: list,
+    max_tool_calls: int = 6,
+    request_id: str | None = None,
+    actor_id: int | None = None,
+) -> str:
+    actor_token = set_actor_id(actor_id)
+    try:
+        return _run_agent(conversation_messages, max_tool_calls, request_id)
+    finally:
+        restore_actor_id(actor_token)
+
+
+def _run_agent(
     conversation_messages: list,
     max_tool_calls: int = 6,
     request_id: str | None = None,

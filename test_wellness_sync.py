@@ -220,7 +220,8 @@ def test_activity_sync_preserves_both_note_fields_and_invalidates_only_edits():
 
 
 class SqliteActivityCursor:
-    def __init__(self, connection):
+    def __init__(self, connection, owner):
+        self.owner = owner
         self.cursor = connection.cursor()
 
     def __enter__(self):
@@ -230,6 +231,41 @@ class SqliteActivityCursor:
         self.cursor.close()
 
     def execute(self, query, params=()):
+        if "INSERT INTO activity_coaching_metrics" in query:
+            import json
+
+            (
+                activity_id, *values,
+            ) = params
+            existing = self.owner.coaching_metrics.setdefault(activity_id, {})
+            fields = {
+                "average_power_watts": 0,
+                "weighted_average_power_watts": 1,
+                "average_cadence": 2,
+                "average_stride_meters": 4,
+                "lthr_bpm": 5,
+                "intensity_pct": 8,
+                "trimp": 9,
+                "hr_recovery_60s_bpm": 10,
+            }
+            is_new = not existing
+            original = dict(existing)
+            for field, index in fields.items():
+                value = values[index]
+                if value is not None:
+                    existing[field] = value
+            existing["cadence_unit"] = values[3]
+            existing["activity_source"] = values[6]
+            existing["power_meter_name"] = values[7]
+            provenance = json.loads(values[13])
+            zones = json.loads(values[11])
+            if is_new or provenance["endpoint"] == "activity_detail":
+                existing["zone_context"] = zones
+            existing["derived_metric_version"] = values[12]
+            existing["provenance"] = provenance
+            existing["quality_flags"] = json.loads(values[14])
+            self._rowcount = int(is_new or existing != original)
+            return
         self.cursor.execute(query.replace("%s", "?"), params)
 
     def fetchone(self):
@@ -237,7 +273,7 @@ class SqliteActivityCursor:
 
     @property
     def rowcount(self):
-        return self.cursor.rowcount
+        return getattr(self, "_rowcount", self.cursor.rowcount)
 
 
 class SqliteActivityConnection:
@@ -254,10 +290,11 @@ class SqliteActivityConnection:
                 form_tsb REAL, intervals_gear_id TEXT, is_deleted BOOLEAN, unrelated TEXT
             )
         """)
+        self.coaching_metrics = {}
         self.db.row_factory = sqlite3.Row
 
     def cursor(self):
-        return SqliteActivityCursor(self.db)
+        return SqliteActivityCursor(self.db, self)
 
     def commit(self):
         self.db.commit()
@@ -399,6 +436,64 @@ def test_activity_metric_backfill_only_fills_missing_columns():
     assert pipeline.db_conn.db.execute(
         "SELECT COUNT(*) FROM training_metrics"
     ).fetchone()[0] == 1
+
+
+def test_activity_metric_sync_stores_provenance_zones_and_is_idempotent():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    source = {
+        **activity("123"),
+        "type": "Run",
+        "average_cadence": 82,
+        "icu_average_watts": 210,
+        "icu_weighted_avg_watts": 225,
+        "lthr": 165,
+        "source": "GARMIN_CONNECT",
+        "power_meter": "Example meter",
+        "has_heartrate": True,
+        "device_watts": True,
+        "icu_hrr": {"hrr": 18},
+        "icu_hr_zones": [120, 140],
+        "icu_hr_zone_times": [600, 400],
+    }
+
+    pipeline._store_activities([source])
+    first = dict(pipeline.db_conn.coaching_metrics["123"])
+    assert first["average_cadence"] == 164
+    assert first["average_power_watts"] == 210
+    assert first["weighted_average_power_watts"] == 225
+    assert first["lthr_bpm"] == 165
+    assert first["activity_source"] == "GARMIN_CONNECT"
+    assert first["power_meter_name"] == "Example meter"
+    assert first["cadence_unit"] == "steps_per_minute"
+    assert first["hr_recovery_60s_bpm"] == 18
+    assert first["zone_context"]["heart_rate"][1]["upper_boundary"] == 140
+    assert first["quality_flags"]["heart_rate_sensor_reliability"] == "unknown"
+    assert first["quality_flags"]["heart_rate_available"] is True
+
+    pipeline._store_activities([source])
+    assert pipeline.db_conn.coaching_metrics["123"] == first
+
+
+def test_detail_backfill_is_opt_in_and_does_not_fetch_streams_by_default():
+    pipeline = make_activity_pipeline([], {})
+    pipeline.db_conn = SqliteActivityConnection()
+    source = {"id": "123", "elapsed_time": 1900}
+    pipeline.icu_client.get_activities = lambda **_kwargs: [source]
+    detail_calls = []
+    pipeline.icu_client.get_activity = lambda activity_id: (
+        detail_calls.append(activity_id)
+        or {"id": activity_id, "type": "Run", "icu_hrr": {"hrr": 20},
+            "icu_hr_zones": [130], "icu_hr_zone_times": [300]}
+    )
+
+    pipeline.backfill_activity_coaching_metrics(date(2026, 1, 1), date(2026, 1, 2))
+    assert detail_calls == []
+    pipeline.backfill_activity_coaching_metrics(
+        date(2026, 1, 1), date(2026, 1, 2), include_detail=True
+    )
+    assert detail_calls == ["123"]
+    assert pipeline.db_conn.coaching_metrics["123"]["zone_context"]["heart_rate"][0]["upper_boundary"] == 130
 
 
 def test_activity_upsert_preserves_null_metrics_and_form_without_both_inputs():

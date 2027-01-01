@@ -25,19 +25,32 @@ def activity(activity_id, **changes):
 
 def test_candidate_pairs_and_exclusions_are_auditable():
     a = [
-        activity("a"),
+        activity("a", average_power_watts=180, average_cadence=168,
+                 cadence_unit="steps_per_minute", trimp=95,
+                 lthr_bpm=165, activity_source="GARMIN_CONNECT",
+                 power_meter_name="Meter A",
+                 zone_context={"heart_rate": [{"zone": "Z1", "upper_boundary": 120}]}),
         activity("interval", activity_name="Intervals 6x3"),
         activity("missing", average_hr=None),
         activity("terrain", elevation_gain_meters=500),
         activity("wrong_sport", activity_type="TrailRun"),
     ]
-    b = [activity("b", average_speed_mps=2.75, average_hr=140)]
+    b = [activity("b", average_speed_mps=2.75, average_hr=140,
+                  average_power_watts=190, average_cadence=170,
+                  cadence_unit="steps_per_minute", trimp=98, lthr_bpm=168,
+                  activity_source="GARMIN_CONNECT", power_meter_name="Meter A",
+                  zone_context={"heart_rate": [{"zone": "Z1", "upper_boundary": 125}]})]
     result = compare_activity_summaries(a, b, *ARGS)
     assert result["pair_count"] == 1
     pair = result["pairs"][0]
     assert (pair["activity_id_a"], pair["activity_id_b"]) == ("a", "b")
     assert pair["speed_change_pct"] == 10
     assert pair["speed_per_hr_change_pct"] == 10
+    assert pair["summary_metrics"]["average_power_watts"] == [180, 190]
+    assert pair["summary_metrics"]["cadence_unit"] == ["steps_per_minute", "steps_per_minute"]
+    assert pair["summary_metrics"]["lthr_bpm"] == [165, 168]
+    assert result["period_a"]["included"][0]["activity_source"] == "GARMIN_CONNECT"
+    assert pair["summary_metrics"]["zone_context"][0]["heart_rate"][0]["upper_boundary"] == 120
     assert result["period_a"]["included_count"] == 1
     assert result["period_a"]["excluded_count"] == 4
     excluded = {item["activity_id"]: item["reasons"] for item in result["period_a"]["excluded"]}
@@ -123,6 +136,8 @@ def test_db_query_reads_both_periods_without_a_silent_limit(monkeypatch):
         (ARGS[0], ARGS[1], "Run"), (ARGS[2], ARGS[3], "Run"),
     ]
     assert all("is_deleted = false" in query and "LIMIT" not in query for query, _ in cursor.calls)
+    assert all("activity_coaching_metrics" in query for query, _ in cursor.calls)
+    assert all("zone_context" in query and "provenance" in query for query, _ in cursor.calls)
     with pytest.raises(ValueError):
         memory.compare_longitudinal_performance(*ARGS[:2], *ARGS[:2], "Run")
     assert len(cursor.calls) == 2

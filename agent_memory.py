@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from threading import Lock
@@ -257,14 +258,20 @@ class SupabaseAgentMemory:
         """Returns the most recent physiological training metrics from production DB"""
         query = """
         SELECT 
-            activity_name, activity_type, distance_meters, 
-            moving_time_seconds, elapsed_time_seconds, elevation_gain_meters,
-            total_elevation_loss_meters, average_speed_mps, max_hr_bpm,
-            recording_device, rpe,
-            icu_load, fitness_ctl, fatigue_atl, form_tsb
-        FROM training_metrics
-        WHERE is_deleted = false
-        ORDER BY activity_date DESC
+            m.activity_name, m.activity_type, m.distance_meters,
+            m.moving_time_seconds, m.elapsed_time_seconds, m.elevation_gain_meters,
+            m.total_elevation_loss_meters, m.average_speed_mps, m.max_hr_bpm,
+            m.recording_device, m.rpe, m.icu_load, m.fitness_ctl, m.fatigue_atl, m.form_tsb,
+            coaching.average_power_watts, coaching.weighted_average_power_watts,
+            coaching.average_cadence, coaching.cadence_unit, coaching.average_stride_meters,
+            coaching.lthr_bpm, coaching.activity_source, coaching.power_meter_name,
+            coaching.intensity_pct, coaching.trimp, coaching.hr_recovery_60s_bpm,
+            coaching.zone_context, coaching.derived_metric_version,
+            coaching.provenance, coaching.quality_flags
+        FROM training_metrics m
+        LEFT JOIN activity_coaching_metrics coaching ON coaching.activity_id = m.activity_id
+        WHERE m.is_deleted = false
+        ORDER BY m.activity_date DESC
         LIMIT 1;
         """
         try:
@@ -367,13 +374,20 @@ class SupabaseAgentMemory:
         """Return one synced activity using its Intervals.icu ID."""
         query = """
         SELECT
-            activity_id, activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elapsed_time_seconds,
-            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, calories,
-            rpe, icu_load, fitness_ctl, fatigue_atl, form_tsb
-        FROM training_metrics
-        WHERE activity_id = %s AND is_deleted = false
+            m.activity_id, m.activity_date::text, m.activity_name, m.activity_type,
+            m.distance_meters, m.moving_time_seconds, m.elapsed_time_seconds,
+            m.elevation_gain_meters, m.total_elevation_loss_meters, m.average_speed_mps,
+            m.max_hr_bpm, m.recording_device, m.calories, m.rpe, m.icu_load,
+            m.fitness_ctl, m.fatigue_atl, m.form_tsb,
+            coaching.average_power_watts, coaching.weighted_average_power_watts,
+            coaching.average_cadence, coaching.cadence_unit, coaching.average_stride_meters,
+            coaching.lthr_bpm, coaching.activity_source, coaching.power_meter_name,
+            coaching.intensity_pct, coaching.trimp, coaching.hr_recovery_60s_bpm,
+            coaching.zone_context, coaching.derived_metric_version,
+            coaching.provenance, coaching.quality_flags
+        FROM training_metrics m
+        LEFT JOIN activity_coaching_metrics coaching ON coaching.activity_id = m.activity_id
+        WHERE m.activity_id = %s AND m.is_deleted = false
         LIMIT 1;
         """
         try:
@@ -384,6 +398,141 @@ class SupabaseAgentMemory:
         except Exception as e:
             print(f"⚠️ Error fetching activity {activity_id}: {e}")
             return None
+
+    def create_schedule_proposal(self, proposal: dict) -> dict:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE adaptive_training_proposals
+                SET status = 'expired', updated_at = now()
+                WHERE actor_id = %s AND status = 'pending' AND expires_at <= now();
+                """,
+                (proposal["actor_id"],),
+            )
+            cursor.execute(
+                """
+                INSERT INTO adaptive_training_proposals (
+                    proposal_id, actor_id, start_date, end_date, snapshot_hash,
+                    snapshot_events, changes, context, review_context, expires_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb,
+                    %s::jsonb, %s::jsonb, %s::timestamptz
+                )
+                RETURNING proposal_id, actor_id, start_date, end_date, status, created_at, expires_at;
+                """,
+                (
+                    proposal["proposal_id"], proposal["actor_id"], proposal["start_date"],
+                    proposal["end_date"], proposal["snapshot_hash"],
+                    json.dumps(proposal["snapshot_events"]), json.dumps(proposal["changes"]),
+                    json.dumps(proposal["context"]), json.dumps(proposal["review_context"]),
+                    proposal["expires_at"],
+                ),
+            )
+            return dict(cursor.fetchone())
+
+    def get_pending_schedule_proposal(self, actor_id: int, since: datetime):
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT proposal_id, actor_id, start_date, end_date, status,
+                       snapshot_events, changes, context, review_context,
+                       created_at, expires_at
+                FROM adaptive_training_proposals
+                WHERE actor_id = %s AND status = 'pending'
+                    AND expires_at > now() AND created_at >= %s
+                ORDER BY created_at DESC
+                LIMIT 1;
+                """,
+                (actor_id, since),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def get_open_schedule_proposal(self, actor_id: int):
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE adaptive_training_proposals
+                SET status = 'expired', updated_at = now()
+                WHERE actor_id = %s AND status = 'pending' AND expires_at <= now();
+                """,
+                (actor_id,),
+            )
+            cursor.execute(
+                """
+                SELECT proposal_id, status
+                FROM adaptive_training_proposals
+                WHERE actor_id = %s
+                    AND status IN ('pending', 'applying', 'partial_failure')
+                ORDER BY created_at DESC
+                LIMIT 1;
+                """,
+                (actor_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def get_schedule_proposal(self, proposal_id: str, actor_id: int):
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE adaptive_training_proposals
+                SET status = 'expired', updated_at = now()
+                WHERE proposal_id = %s AND actor_id = %s
+                    AND status = 'pending' AND expires_at <= now();
+                """,
+                (proposal_id, actor_id),
+            )
+            cursor.execute(
+                """
+                SELECT proposal_id, actor_id, start_date, end_date, status,
+                       snapshot_hash, snapshot_events, changes, context,
+                       review_context, result, created_at, expires_at
+                FROM adaptive_training_proposals
+                WHERE proposal_id = %s AND actor_id = %s;
+                """,
+                (proposal_id, actor_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def claim_schedule_proposal(self, proposal_id: str, actor_id: int):
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE adaptive_training_proposals
+                SET status = 'applying', approved_at = COALESCE(approved_at, now()),
+                    updated_at = now()
+                WHERE proposal_id = %s AND actor_id = %s
+                    AND status IN ('pending', 'partial_failure')
+                    AND (status = 'partial_failure' OR expires_at > now())
+                RETURNING proposal_id, actor_id, start_date, end_date, status,
+                          snapshot_hash, snapshot_events, changes, context,
+                          review_context, result, created_at, expires_at;
+                """,
+                (proposal_id, actor_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def finish_schedule_proposal(
+        self, proposal_id: str, actor_id: int, status: str, result: dict
+    ) -> bool:
+        allowed = {"applied", "partial_failure", "conflict", "expired"}
+        if status not in allowed:
+            raise ValueError("Invalid adaptive proposal status.")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE adaptive_training_proposals
+                SET status = %s, result = %s::jsonb, updated_at = now()
+                WHERE proposal_id = %s AND actor_id = %s AND status = 'applying'
+                RETURNING proposal_id;
+                """,
+                (status, json.dumps(result), proposal_id, actor_id),
+            )
+            return cursor.fetchone() is not None
 
     def get_activities_without_events(self, days_back: int = 2) -> list[str]:
         """Return recent qualifying activities that have not been notified yet."""
@@ -611,13 +760,20 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         query = f"""
         SELECT
-            activity_id, activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elapsed_time_seconds,
-            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, intervals_gear_id, calories,
-            rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
-        FROM training_metrics
-        WHERE is_deleted = false
+            m.activity_id, m.activity_date::text, m.activity_name, m.activity_type,
+            m.distance_meters, m.moving_time_seconds, m.elapsed_time_seconds,
+            m.elevation_gain_meters, m.total_elevation_loss_meters, m.average_speed_mps,
+            m.max_hr_bpm, m.recording_device, m.intervals_gear_id, m.calories,
+            m.rpe, m.feel, m.icu_load, m.average_hr, m.fitness_ctl, m.fatigue_atl, m.form_tsb,
+            coaching.average_power_watts, coaching.weighted_average_power_watts,
+            coaching.average_cadence, coaching.cadence_unit, coaching.average_stride_meters,
+            coaching.lthr_bpm, coaching.activity_source, coaching.power_meter_name,
+            coaching.intensity_pct, coaching.trimp, coaching.hr_recovery_60s_bpm,
+            coaching.zone_context, coaching.derived_metric_version,
+            coaching.provenance, coaching.quality_flags
+        FROM training_metrics m
+        LEFT JOIN activity_coaching_metrics coaching ON coaching.activity_id = m.activity_id
+        WHERE m.is_deleted = false
         ORDER BY {sort_column} DESC NULLS LAST
         LIMIT %s;
         """
@@ -635,14 +791,21 @@ class SupabaseAgentMemory:
         sort_column = self._SORT_COLUMNS.get(sort_by, "activity_date")
         base_query = f"""
         SELECT
-            activity_id, activity_date::text, activity_name, activity_type,
-            distance_meters, moving_time_seconds, elapsed_time_seconds,
-            elevation_gain_meters, total_elevation_loss_meters, average_speed_mps,
-            max_hr_bpm, recording_device, intervals_gear_id, calories,
-            rpe, feel, icu_load, average_hr, fitness_ctl, fatigue_atl, form_tsb
-        FROM training_metrics
-        WHERE activity_date::date BETWEEN %s AND %s
-            AND is_deleted = false
+            m.activity_id, m.activity_date::text, m.activity_name, m.activity_type,
+            m.distance_meters, m.moving_time_seconds, m.elapsed_time_seconds,
+            m.elevation_gain_meters, m.total_elevation_loss_meters, m.average_speed_mps,
+            m.max_hr_bpm, m.recording_device, m.intervals_gear_id, m.calories,
+            m.rpe, m.feel, m.icu_load, m.average_hr, m.fitness_ctl, m.fatigue_atl, m.form_tsb,
+            coaching.average_power_watts, coaching.weighted_average_power_watts,
+            coaching.average_cadence, coaching.cadence_unit, coaching.average_stride_meters,
+            coaching.lthr_bpm, coaching.activity_source, coaching.power_meter_name,
+            coaching.intensity_pct, coaching.trimp, coaching.hr_recovery_60s_bpm,
+            coaching.zone_context, coaching.derived_metric_version,
+            coaching.provenance, coaching.quality_flags
+        FROM training_metrics m
+        LEFT JOIN activity_coaching_metrics coaching ON coaching.activity_id = m.activity_id
+        WHERE m.activity_date::date BETWEEN %s AND %s
+            AND m.is_deleted = false
         """
         params: list = [start_date, end_date]
         if activity_type:
@@ -665,13 +828,21 @@ class SupabaseAgentMemory:
 
         validate_request(start_a, end_a, start_b, end_b, activity_type)
         query = """
-        SELECT activity_id, activity_date::text, activity_name, activity_type,
-               distance_meters, moving_time_seconds, elevation_gain_meters,
-               average_speed_mps, average_hr
-        FROM training_metrics
-        WHERE activity_date::date BETWEEN %s AND %s
-          AND activity_type = %s AND is_deleted = false
-        ORDER BY activity_date, activity_id;
+        SELECT m.activity_id, m.activity_date::text, m.activity_name, m.activity_type,
+               m.distance_meters, m.moving_time_seconds, m.elevation_gain_meters,
+               m.average_speed_mps, m.average_hr,
+               m.total_elevation_loss_meters, m.max_hr_bpm, m.icu_load,
+               coaching.average_power_watts, coaching.weighted_average_power_watts,
+               coaching.average_cadence, coaching.cadence_unit, coaching.average_stride_meters,
+               coaching.lthr_bpm, coaching.activity_source, coaching.power_meter_name,
+               coaching.intensity_pct, coaching.trimp, coaching.hr_recovery_60s_bpm,
+               coaching.zone_context, coaching.derived_metric_version,
+               coaching.provenance, coaching.quality_flags
+        FROM training_metrics m
+        LEFT JOIN activity_coaching_metrics coaching ON coaching.activity_id = m.activity_id
+        WHERE m.activity_date::date BETWEEN %s AND %s
+          AND m.activity_type = %s AND m.is_deleted = false
+        ORDER BY m.activity_date, m.activity_id;
         """
         with self._cursor() as cur:
             cur.execute(query, (start_a, end_a, activity_type))

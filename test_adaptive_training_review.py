@@ -69,6 +69,11 @@ def _install_sources(coach, monkeypatch, events, activities):
     coach.memory.get_injury_context = lambda *args, **kwargs: []
 
 
+def test_unapproved_calendar_delete_is_not_exposed_as_a_model_tool(coach):
+    assert coach.propose_training_schedule in coach.ALL_TOOLS
+    assert coach.delete_scheduled_workout not in coach.ALL_TOOLS
+
+
 def test_chat_note_preserves_text_and_posted_activity_reference(coach, monkeypatch):
     seen = []
     coach.memory.add_training_note = lambda text, day, **kwargs: (

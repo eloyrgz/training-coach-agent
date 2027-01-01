@@ -1,12 +1,14 @@
 import os
 import sys
 import socket
+import json
 import psycopg2
 from datetime import date, datetime, timedelta
 from dotenv import load_dotenv
 from urllib.parse import urlparse
 
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
+from coaching_metrics import extract_coaching_metrics
 
 # Load environment variables from the .env file
 load_dotenv(override=True)
@@ -99,8 +101,10 @@ class TrainingDataPipeline:
             self._generate_pending_embeddings()
         self.sync_daily_wellness(activity_date, activity_date)
 
-    def backfill_activity_coaching_metrics(self, start_date: date, end_date: date) -> int:
-        """Fill only missing coaching-metric fields for existing activities in a date range."""
+    def backfill_activity_coaching_metrics(
+        self, start_date: date, end_date: date, *, include_detail: bool = False
+    ) -> int:
+        """Refresh summary fields; fetch full details only when explicitly requested."""
         if start_date > end_date:
             raise ValueError("Activity backfill start date must not be after end date")
 
@@ -146,12 +150,150 @@ class TrainingDataPipeline:
                     activity.get("max_heartrate"),
                     activity.get("device_name"),
                 )
-                if all(value is None for value in metrics):
-                    continue
-                cur.execute(query, (*metrics, str(activity["id"]), *metrics))
-                updated += cur.rowcount
+                activity_updated = False
+                if any(value is not None for value in metrics):
+                    cur.execute(query, (*metrics, str(activity["id"]), *metrics))
+                    activity_updated = cur.rowcount > 0
+                metric_record = activity
+                source = "activity_summary"
+                if include_detail:
+                    metric_record = self.icu_client.get_activity(activity["id"])
+                    if (
+                        not isinstance(metric_record, dict)
+                        or str(metric_record.get("id")) != str(activity["id"])
+                    ):
+                        raise ValueError(
+                            f"Intervals.icu returned invalid detail for activity {activity['id']}"
+                        )
+                    source = "activity_detail"
+                metrics_updated = self._store_coaching_metrics(cur, metric_record, source)
+                updated += int(activity_updated or metrics_updated)
             self.db_conn.commit()
         return updated
+
+    @staticmethod
+    def _store_coaching_metrics(cursor, activity, source="activity_summary"):
+        metrics = extract_coaching_metrics(activity, source=source)
+        cursor.execute(
+            """
+            INSERT INTO activity_coaching_metrics (
+                activity_id, average_power_watts, weighted_average_power_watts,
+                average_cadence, cadence_unit, average_stride_meters,
+                lthr_bpm, activity_source, power_meter_name,
+                intensity_pct, trimp, hr_recovery_60s_bpm, zone_context, derived_metric_version,
+                provenance, quality_flags
+            )
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s::jsonb, %s, %s::jsonb, %s::jsonb
+            )
+            ON CONFLICT (activity_id) DO UPDATE SET
+                average_power_watts = COALESCE(EXCLUDED.average_power_watts, activity_coaching_metrics.average_power_watts),
+                weighted_average_power_watts = COALESCE(EXCLUDED.weighted_average_power_watts, activity_coaching_metrics.weighted_average_power_watts),
+                average_cadence = COALESCE(EXCLUDED.average_cadence, activity_coaching_metrics.average_cadence),
+                cadence_unit = COALESCE(EXCLUDED.cadence_unit, activity_coaching_metrics.cadence_unit),
+                average_stride_meters = COALESCE(EXCLUDED.average_stride_meters, activity_coaching_metrics.average_stride_meters),
+                lthr_bpm = COALESCE(EXCLUDED.lthr_bpm, activity_coaching_metrics.lthr_bpm),
+                activity_source = COALESCE(EXCLUDED.activity_source, activity_coaching_metrics.activity_source),
+                power_meter_name = COALESCE(EXCLUDED.power_meter_name, activity_coaching_metrics.power_meter_name),
+                intensity_pct = COALESCE(EXCLUDED.intensity_pct, activity_coaching_metrics.intensity_pct),
+                trimp = COALESCE(EXCLUDED.trimp, activity_coaching_metrics.trimp),
+                hr_recovery_60s_bpm = COALESCE(EXCLUDED.hr_recovery_60s_bpm, activity_coaching_metrics.hr_recovery_60s_bpm),
+                zone_context = CASE
+                    WHEN EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                        OR EXCLUDED.provenance->'source_fields' ?| ARRAY[
+                            'icu_hr_zones', 'icu_hr_zone_times', 'pace_zones',
+                            'pace_zone_times', 'icu_power_zones'
+                        ]
+                    THEN EXCLUDED.zone_context
+                    ELSE activity_coaching_metrics.zone_context
+                END,
+                derived_metric_version = CASE
+                    WHEN EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                        OR activity_coaching_metrics.average_cadence IS NULL
+                        OR EXCLUDED.average_cadence IS NOT NULL
+                    THEN EXCLUDED.derived_metric_version
+                    ELSE activity_coaching_metrics.derived_metric_version
+                END,
+                provenance = CASE
+                    WHEN EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                        OR activity_coaching_metrics.provenance->>'endpoint' IS DISTINCT FROM 'activity_detail'
+                    THEN EXCLUDED.provenance ELSE activity_coaching_metrics.provenance
+                END,
+                quality_flags = CASE
+                    WHEN EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                        OR activity_coaching_metrics.provenance->>'endpoint' IS DISTINCT FROM 'activity_detail'
+                    THEN EXCLUDED.quality_flags ELSE activity_coaching_metrics.quality_flags
+                END,
+                updated_at = now()
+            WHERE
+                (EXCLUDED.average_power_watts IS NOT NULL
+                    AND activity_coaching_metrics.average_power_watts IS DISTINCT FROM EXCLUDED.average_power_watts)
+                OR (EXCLUDED.weighted_average_power_watts IS NOT NULL
+                    AND activity_coaching_metrics.weighted_average_power_watts IS DISTINCT FROM EXCLUDED.weighted_average_power_watts)
+                OR (EXCLUDED.average_cadence IS NOT NULL
+                    AND activity_coaching_metrics.average_cadence IS DISTINCT FROM EXCLUDED.average_cadence)
+                OR (EXCLUDED.cadence_unit IS NOT NULL
+                    AND activity_coaching_metrics.cadence_unit IS DISTINCT FROM EXCLUDED.cadence_unit)
+                OR (EXCLUDED.average_stride_meters IS NOT NULL
+                    AND activity_coaching_metrics.average_stride_meters IS DISTINCT FROM EXCLUDED.average_stride_meters)
+                OR (EXCLUDED.lthr_bpm IS NOT NULL
+                AND activity_coaching_metrics.lthr_bpm IS DISTINCT FROM EXCLUDED.lthr_bpm)
+                OR (EXCLUDED.activity_source IS NOT NULL
+                AND activity_coaching_metrics.activity_source IS DISTINCT FROM EXCLUDED.activity_source)
+                OR (EXCLUDED.power_meter_name IS NOT NULL
+                AND activity_coaching_metrics.power_meter_name IS DISTINCT FROM EXCLUDED.power_meter_name)
+                OR (EXCLUDED.intensity_pct IS NOT NULL
+                    AND activity_coaching_metrics.intensity_pct IS DISTINCT FROM EXCLUDED.intensity_pct)
+                OR (EXCLUDED.trimp IS NOT NULL
+                    AND activity_coaching_metrics.trimp IS DISTINCT FROM EXCLUDED.trimp)
+                OR (EXCLUDED.hr_recovery_60s_bpm IS NOT NULL
+                    AND activity_coaching_metrics.hr_recovery_60s_bpm IS DISTINCT FROM EXCLUDED.hr_recovery_60s_bpm)
+                OR (
+                    (EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                    OR EXCLUDED.provenance->'source_fields' ?| ARRAY[
+                        'icu_hr_zones', 'icu_hr_zone_times', 'pace_zones',
+                        'pace_zone_times', 'icu_power_zones'
+                    ])
+                    AND activity_coaching_metrics.zone_context IS DISTINCT FROM EXCLUDED.zone_context
+                )
+                OR (
+                    (EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                    OR activity_coaching_metrics.average_cadence IS NULL
+                    OR EXCLUDED.average_cadence IS NOT NULL)
+                    AND activity_coaching_metrics.derived_metric_version IS DISTINCT FROM EXCLUDED.derived_metric_version
+                )
+                OR (
+                    (EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                    OR activity_coaching_metrics.provenance->>'endpoint' IS DISTINCT FROM 'activity_detail')
+                    AND activity_coaching_metrics.provenance IS DISTINCT FROM EXCLUDED.provenance
+                )
+                OR (
+                    (EXCLUDED.provenance->>'endpoint' = 'activity_detail'
+                    OR activity_coaching_metrics.provenance->>'endpoint' IS DISTINCT FROM 'activity_detail')
+                    AND activity_coaching_metrics.quality_flags IS DISTINCT FROM EXCLUDED.quality_flags
+                );
+            """,
+            (
+                str(activity["id"]),
+                metrics["average_power_watts"],
+                metrics["weighted_average_power_watts"],
+                metrics["average_cadence"],
+                metrics["cadence_unit"],
+                metrics["average_stride_meters"],
+                metrics["lthr_bpm"],
+                metrics["activity_source"],
+                metrics["power_meter_name"],
+                metrics["intensity_pct"],
+                metrics["trimp"],
+                metrics["hr_recovery_60s_bpm"],
+                json.dumps(metrics["zone_context"]),
+                metrics["derived_metric_version"],
+                json.dumps(metrics["provenance"]),
+                json.dumps(metrics["quality_flags"]),
+            ),
+        )
+        return getattr(cursor, "rowcount", 1) > 0
 
     def _store_activities(self, activities):
         for act in activities:
@@ -237,6 +379,7 @@ class TrainingDataPipeline:
                     average_speed is not None, max_hr is not None,
                     recording_device is not None,
                 ))
+                self._store_coaching_metrics(cur, act)
                 
                 # 2. Extract subjective logs for context
                 notes = act.get('developer_text') or act.get('description')
