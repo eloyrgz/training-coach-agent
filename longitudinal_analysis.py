@@ -41,6 +41,9 @@ def _prepare(row):
         "date": row["activity_date"],
         "name": row["activity_name"],
         "activity_type": row["activity_type"],
+        "activity_source": row.get("activity_source"),
+        "recording_device": row.get("recording_device"),
+        "power_meter_name": row.get("power_meter_name"),
         "hr_source_quality": "unknown",
     }
     reasons = []
@@ -51,6 +54,16 @@ def _prepare(row):
         values[field] = _number(row.get(field), zero=field == "elevation_gain_meters")
         if values[field] is None:
             reasons.append(f"Missing or invalid {field}.")
+    for field in (
+        "average_power_watts", "weighted_average_power_watts", "average_cadence",
+        "average_stride_meters", "intensity_pct", "trimp", "hr_recovery_60s_bpm",
+        "lthr_bpm", "total_elevation_loss_meters", "max_hr_bpm", "icu_load",
+    ):
+        values[field] = _number(row.get(field), zero=True)
+    values["cadence_unit"] = row.get("cadence_unit")
+    values["zone_context"] = row.get("zone_context")
+    values["metric_quality"] = row.get("quality_flags")
+    values["metric_provenance"] = row.get("provenance")
     if reasons:
         return record, None, reasons
     values["elevation_m_per_km"] = values["elevation_gain_meters"] * 1000 / values["distance_meters"]
@@ -108,6 +121,17 @@ def compare_activity_summaries(rows_a, rows_b, start_a, end_a, start_b, end_b, a
             "speed_change_pct": round(100 * (b["average_speed_mps"] / a["average_speed_mps"] - 1), 2),
             "speed_per_hr_mps_per_bpm": [round(efficiency_a, 5), round(efficiency_b, 5)],
             "speed_per_hr_change_pct": round(100 * (efficiency_b / efficiency_a - 1), 2),
+            "summary_metrics": {
+                field: [a[field], b[field]]
+                for field in (
+                    "average_power_watts", "weighted_average_power_watts",
+                    "average_cadence", "cadence_unit", "average_stride_meters", "intensity_pct",
+                    "lthr_bpm", "trimp", "hr_recovery_60s_bpm", "total_elevation_loss_meters",
+                    "max_hr_bpm", "icu_load", "zone_context", "metric_quality",
+                    "metric_provenance",
+                )
+                if a.get(field) is not None and b.get(field) is not None
+            },
         })
     for index, used in enumerate((used_a, used_b)):
         for i, (record, _) in enumerate(candidates[index]):

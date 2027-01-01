@@ -25,7 +25,7 @@ intervals-icu-client  ◄── shared package (github.com/eloyrgz/intervals-icu
       │          ┌───────────┼───────────┬───────────┐
       │          ▼           ▼           ▼           ▼
       │    coach_tools.py  plan_tools.py       ntc_tools.py
-      │    (15 tools)      (5 tools)           (4 tools)
+      │    (14 tools)      (5 tools)           (4 tools)
       │                      │                   │
       │                      ▼                   ▼
       │              plan_generator/       ntc_catalog/  (git submodule)
@@ -126,9 +126,8 @@ ATHLETE_MEDICAL_HISTORY="Neuroma pie derecho en 2024, recaídas con aumento brus
 
 # --- TELEGRAM BOT CONFIG ---
 TELEGRAM_BOT_TOKEN=your_bot_token_from_botfather
-# Comma-separated Telegram user IDs allowed to use the bot
-# Required for proactive activity feedback callbacks; callbacks deny access if unset
-# Leave empty to allow anyone (not recommended in production)
+# Comma-separated Telegram user IDs allowed to use the bot and approve schedule proposals
+# Schedule approval is disabled when unset; empty still allows ordinary bot chat
 TELEGRAM_ALLOWED_USER_IDS=123456789
 
 # --- OPTIONAL OPERATIONAL DIAGNOSTICS THRESHOLDS ---
@@ -358,23 +357,34 @@ load trends, the 14 days before the review start through its end for
 sleep/recovery history, and relevant dated training notes.
 It defaults to seven days from today and accepts date ranges up to 14 days.
 Availability, goals, and sport preferences can be passed separately when the
-athlete states them; these inputs are not stored. Missing context and empty
-data sources are called out rather than filled with assumptions.
+athlete states them; a saved proposal retains these exact inputs for its
+approval preview. Missing context and empty data sources are called out rather
+than filled with assumptions.
 
-This review tool is read-only. The coach should present proposed changes with
-their evidence and weekly effect, and wait for explicit approval before using
-calendar-writing tools. Same-day sessions are not automatically paired when
-there is more than one planned or recorded session. A unique same-sport daily
-pair is only a candidate; use `compare_planned_vs_actual` for step-level
-comparison when useful. Semantic training-note results are relevant matches,
-not a complete log.
+Same-day sessions are not automatically paired when there is more than one
+planned or recorded session. A unique same-sport daily pair is only a
+candidate; use `compare_planned_vs_actual` for step-level comparison when
+useful. Semantic training-note results are relevant matches, not a complete
+log.
 
-The current tools do not provide a transactional, approval-bound way to apply
-a batch of adaptive moves, substitutions, or reductions, nor do they verify a
-multi-change schedule after writing. Those actions must not be claimed as
-automatically applied by the adaptive review; only individually supported
-calendar operations may be performed after the athlete explicitly approves
-the exact preview.
+An adaptive review may save an immutable, exact-change proposal for up to 14
+future days. The proposal includes the athlete-stated availability, goals and
+sport preferences, a preview, and the observed history/data gaps. Increased
+training is blocked when recent activity/RPE/feel, load, recovery or note data
+is incomplete, or when discomfort is reported. Only a user on
+`TELEGRAM_ALLOWED_USER_IDS`, approving the exact preview in their private
+Telegram chat, can apply it; the model has no approval or apply tool. Apply
+re-fetches the calendar, rejects stale changes and any target that is now
+today, past or completed, then updates existing events by exact event ID and
+creates new events with deterministic external IDs. It verifies the resulting
+calendar before marking the proposal applied. Retries use the same approved
+proposal; failed or unverifiable multi-event writes remain visibly
+`partial_failure` rather than being reported as successful. This is not a
+transaction across Intervals.icu events.
+
+Apply `sql/adaptive_training_proposals.sql` before enabling proposals. Set
+`TELEGRAM_ALLOWED_USER_IDS` to a comma-separated list of authorized numeric
+Telegram user IDs; schedule approval stays disabled when this list is empty.
 
 ---
 
@@ -517,19 +527,33 @@ a sync over the desired historical range to refresh edited activities.
 
 #### Historical activity metrics
 
-Apply `sql/activity_coaching_metrics.sql` before deploying the expanded sync. The nullable
-columns store only Intervals.icu activity-summary fields: `recording_device` (`device_name`),
-`elapsed_time_seconds` (seconds), `total_elevation_loss_meters` (meters),
-`average_speed_mps` (meters/second), and `max_hr_bpm` (beats/minute). The public
-[Intervals.icu API schema](https://intervals.icu/api/v1/docs) exposes these fields on its
-`Activity` response; the repository's `activity_analysis.py` already formats elapsed time,
-elevation loss, and speed in those units and identifies heart rate values in bpm. The API
-schema does not require these fields. Missing and null values preserve stored values, while
-explicit zero is saved. The normal sync reads them from bulk activity summaries and does not
-fetch streams for historical rows. `backfill_activity_coaching_metrics(start_date, end_date)`
-is an idempotent, fill-only backfill: it updates only null new columns on existing,
-non-deleted rows, without changing other activity data or reconciling deletions. Run it only
-with a staging/test database; this change does not execute a historical backfill.
+Apply `sql/activity_coaching_metrics.sql` before deploying the expanded sync. Existing
+nullable activity columns store `device_name`, elapsed time (seconds), elevation loss
+(meters), average speed (meters/second), and max HR (beats/minute). The joined
+`activity_coaching_metrics` table stores nullable power, cadence, stride, intensity, TRIMP,
+60-second HR recovery, LTHR (bpm), reported activity source and power-meter name, along with
+zone boundaries, metric version, source-field provenance and quality flags.
+
+Mappings are restricted to fields in the public
+[Intervals.icu Activity API schema](https://intervals.icu/api/v1/docs). The source
+field names are `icu_average_watts`, `icu_weighted_avg_watts`, `average_cadence`,
+`average_stride`, `icu_intensity`, `trimp`, `icu_hrr`, `lthr`, `source`, `power_meter`,
+`has_heartrate`, `device_watts`, and the documented HR/pace/power zone fields. Values
+available directly from bulk activity summaries are stored without fetching streams.
+The existing `activity_analysis.py` semantics are retained: cadence is normalized to
+steps/minute for supported foot sports and revolutions/minute for supported cycling sports;
+stride is used only for supported foot sports; HR recovery is exposed in bpm. HR source and
+sensor reliability remain unknown because the API does not identify the HR sensor. Power
+zone boundaries are retained when present, but power-zone durations are not inferred from
+the generic zone-time field. HR/pace/power boundaries are stored as returned, not replaced
+with current athlete zones. Missing and null values remain unknown; summary backfills do not
+overwrite previously saved detail-derived zones or quality metadata.
+
+`backfill_activity_coaching_metrics(start_date, end_date)` refreshes summary fields for
+existing non-deleted activities. It is idempotent, does not fetch streams, and does not
+reconcile deletions. Pass `include_detail=True` only when full activity details are needed;
+this still does not download streams. Run it only with a staging/test database; no
+historical backfill is performed by this change.
 
 ```python
 from datetime import date
@@ -542,15 +566,10 @@ finally:
     pipeline.close()
 ```
 
-Only these five new direct fields are persisted. `device_name` identifies the recording
-device, not an HR sensor or sensor type; an unknown source stays unknown. The API schema lists
-cadence, stride, threshold HR, intensity, HR recovery, TRIMP, and zone fields but does not
-specify enough units, sport-applicability, or quality semantics to persist them safely. Power
-is present on interval records, not as an activity-summary field. HR drift and aerobic
-decoupling remain on-demand stream analyses; intervals and variable terrain can make those
-comparisons misleading. No new derived metric is stored. Those metrics, raw streams, and
-original activity files remain in Intervals.icu and are fetched only by detailed analysis.
-Do not run a historical sync against production as part of this change.
+HR drift and aerobic decoupling remain on-demand stream analyses; intervals and variable
+terrain can make those comparisons misleading. Raw streams and original activity files
+remain in Intervals.icu and are fetched only by detailed analysis. Do not run a historical
+sync against production as part of this change.
 
 #### Longitudinal performance report
 

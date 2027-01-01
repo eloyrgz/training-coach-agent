@@ -14,10 +14,11 @@ The bot maintains separate conversation history per user.
 import os
 import logging
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, AIMessage
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
@@ -33,6 +34,8 @@ from activity_notifications import build_activity_keyboard, build_note_keyboard,
 from injury_agent import run_injury_assessment, close_db_memory as close_injury_memory
 from coach_tools import memory as db_memory, save_activity_note, save_activity_rpe
 from sync_pipeline import build_pipeline_from_env
+from intervals_icu_client import IntervalsClient
+from training_schedule import apply_approved_schedule_proposal, format_proposal_preview
 
 load_dotenv(override=True)
 
@@ -144,6 +147,64 @@ async def handle_rpe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"{original_text}\n\n{confirmation}".strip(),
         reply_markup=build_note_keyboard(parts[1]),
     )
+
+
+def _apply_schedule_proposal(proposal_id: str, actor_id: int) -> dict:
+    client = IntervalsClient.from_env()
+    if not client:
+        return {"status": "rejected", "error": "Intervals.icu credentials are not configured."}
+    return apply_approved_schedule_proposal(
+        memory=db_memory,
+        client=client,
+        proposal_id=proposal_id,
+        actor_id=actor_id,
+    )
+
+
+async def handle_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+    message = query.message
+    user_id = query.from_user.id
+    chat_id = message.chat_id if message else None
+    if chat_id is None or not _is_notification_chat_allowed(user_id, chat_id):
+        await query.answer("⛔ No tienes acceso a esta acción.", show_alert=True)
+        return
+
+    callback_data = query.data or ""
+    proposal_id = callback_data.removeprefix("schedule:")
+    if not callback_data.startswith("schedule:") or not re.fullmatch(
+        r"[0-9a-fA-F-]{36}", proposal_id
+    ):
+        await query.answer("Acción no válida.", show_alert=True)
+        return
+
+    result = await asyncio.get_event_loop().run_in_executor(
+        None, _apply_schedule_proposal, proposal_id, user_id
+    )
+    status = result.get("status")
+    original_text = message.text or message.caption or ""
+    if status == "applied":
+        await query.answer("Cambios aplicados y verificados.")
+        await message.edit_text(f"{original_text}\n\n✅ Cambios aprobados y verificados en Intervals.icu.")
+        return
+    if status == "partial_failure":
+        await query.answer("Aplicación parcial; revisa el estado y reintenta si procede.", show_alert=True)
+        await message.edit_text(
+            f"{original_text}\n\n⚠️ {result.get('error', 'No se verificaron todos los cambios.')}\n"
+            "Puedes reintentar esta misma propuesta aprobada; los cambios son idempotentes.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "Reintentar cambios aprobados", callback_data=f"schedule:{proposal_id}"
+                )
+            ]]),
+        )
+        return
+
+    error = result.get("error", "La propuesta ya no está disponible.")
+    await query.answer(error[:180], show_alert=True)
+    await message.edit_text(f"{original_text}\n\n⛔ {error}")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -334,11 +395,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     history = _conversations.get(user.id, [])
     history.append(HumanMessage(content=user_text))
+    approval_since = datetime.now(timezone.utc)
+    actor_id = user.id if _is_notification_chat_allowed(user.id, chat_id) else None
 
     try:
         # run_agent is synchronous — run in a thread to avoid blocking the event loop
         reply = await asyncio.get_event_loop().run_in_executor(
-            None, run_agent, history
+            None, lambda: run_agent(history, actor_id=actor_id)
         )
     except Exception as e:
         logger.error("Agent error for user %s: %s", user.id, e)
@@ -350,6 +413,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Telegram has a 4096 char limit per message; split if needed
     for chunk in _split_message(reply):
         await update.message.reply_text(chunk, parse_mode=ParseMode.MARKDOWN)
+    if actor_id is not None:
+        try:
+            proposal = await asyncio.get_event_loop().run_in_executor(
+                None, db_memory.get_pending_schedule_proposal, actor_id, approval_since
+            )
+        except Exception:
+            logger.exception("Could not retrieve schedule proposal for user %s", user.id)
+            await update.message.reply_text(
+                "⚠️ La propuesta se guardó, pero no se pudo mostrar el botón de aprobación. "
+                "No se han aplicado cambios."
+            )
+        else:
+            if proposal:
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "Aprobar todos los cambios exactos",
+                        callback_data=f"schedule:{proposal['proposal_id']}",
+                    )
+                ]])
+                await update.message.reply_text(
+                    format_proposal_preview(proposal),
+                    reply_markup=keyboard,
+                )
 
 
 def _split_message(text: str, limit: int = 4000) -> list[str]:
@@ -382,6 +468,7 @@ def main() -> None:
     app.add_handler(CommandHandler("injury", injury))
     app.add_handler(CallbackQueryHandler(handle_rpe_callback, pattern=r"^rpe:"))
     app.add_handler(CallbackQueryHandler(handle_note_callback, pattern=r"^note:"))
+    app.add_handler(CallbackQueryHandler(handle_schedule_callback, pattern=r"^schedule:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     async def set_commands(_app):

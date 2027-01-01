@@ -20,6 +20,8 @@ class Cursor:
         self.cursor.close()
 
     def execute(self, query, params=()):
+        if "INSERT INTO activity_coaching_metrics" in query:
+            return
         self.cursor.execute(query.replace("%s", "?"), params)
 
     def fetchone(self):

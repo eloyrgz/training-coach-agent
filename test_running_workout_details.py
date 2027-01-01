@@ -208,6 +208,11 @@ def test_mcp_search_to_details(tools, monkeypatch):
     monkeypatch.setenv("INTERVALS_WORKOUT_FOLDER_ID", "42")
     monkeypatch.setattr(tools, "_get_db", DB)
     monkeypatch.setitem(sys.modules, "plan_tools", tools)
+    coach_tools = types.ModuleType("coach_tools")
+    coach_tools.memory = types.SimpleNamespace(
+        get_operational_diagnostics_snapshot=lambda: {}
+    )
+    monkeypatch.setitem(sys.modules, "coach_tools", coach_tools)
     spec = importlib.util.spec_from_file_location("running_mcp_test", Path(__file__).with_name("mcp_server.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -8,6 +8,7 @@ from activity_analysis import STREAM_TYPES, fetch_activity_data, is_valid_activi
 from intervals_icu_client import IntervalsClient, IntervalsAPIError
 from workout_comparison import compare_steps
 from goal_tracking import goal_conflicts, goal_progress, validate_goal_changes
+from training_schedule import create_schedule_proposal, current_actor_id
 
 load_dotenv(override=True)
 
@@ -483,6 +484,43 @@ def review_training_schedule(
 
 
 @tool
+def propose_training_schedule(
+    start_date: str,
+    end_date: str,
+    changes: list[dict],
+    availability: str,
+    goals: str,
+    sport_preferences: str,
+) -> dict:
+    """Create an exact, read-only preview of future workout calendar changes.
+
+    The user must have explicitly provided availability, goals and sport preferences.
+    This tool never writes the calendar; only the authorized Telegram approval button
+    can apply the complete proposal after live-state revalidation.
+    """
+    actor_id = current_actor_id()
+    if actor_id is None:
+        return {"error": "Schedule changes can only be proposed in an authorized private Telegram chat."}
+    client = IntervalsClient.from_env()
+    if not client:
+        return {"error": "Missing INTERVALS_ATHLETE_ID or INTERVALS_API_KEY."}
+    try:
+        return create_schedule_proposal(
+            memory=memory,
+            client=client,
+            actor_id=actor_id,
+            start_date=start_date,
+            end_date=end_date,
+            changes=changes,
+            availability=availability,
+            goals=goals,
+            sport_preferences=sport_preferences,
+        )
+    except (ValueError, RuntimeError, IntervalsAPIError) as error:
+        return {"error": str(error)}
+
+
+@tool
 def delete_scheduled_workout(target_date: str, event_name: str) -> dict:
     """Delete one Intervals.icu calendar entry by its exact date and name.
     First list scheduled entries for that date and confirm the exact name with
@@ -899,7 +937,7 @@ ALL_TOOLS = [
     add_training_note,
     get_scheduled_workouts,
     review_training_schedule,
-    delete_scheduled_workout,
+    propose_training_schedule,
     compare_planned_vs_actual,
     analyze_activity,
     log_rpe,
