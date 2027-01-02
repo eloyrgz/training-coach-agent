@@ -565,11 +565,15 @@ class SupabaseAgentMemory:
                 cursor.execute(
                     """
                     INSERT INTO activity_events (activity_id)
-                    VALUES (%s)
+                    SELECT %s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM training_metrics
+                        WHERE activity_id = %s AND is_deleted = true
+                    )
                     ON CONFLICT (activity_id) DO NOTHING
                     RETURNING activity_id;
                     """,
-                    (activity_id,),
+                    (activity_id, activity_id),
                 )
                 inserted = cursor.fetchone() is not None
                 self.conn.commit()
@@ -583,16 +587,21 @@ class SupabaseAgentMemory:
         """Atomically claim one due event, recovering work left processing after a crash."""
         query = """
         WITH next_event AS (
-            SELECT activity_id
-            FROM activity_events
-            WHERE (
+            SELECT event.activity_id
+            FROM activity_events AS event
+            WHERE event.attempts < 8
+              AND NOT EXISTS (
+                  SELECT 1 FROM training_metrics AS metric
+                  WHERE metric.activity_id = event.activity_id
+                    AND metric.is_deleted = true
+              )
+              AND ((
                 status IN ('queued', 'failed')
-                AND attempts < 8
                 AND scheduled_at <= now()
             ) OR (
                 status = 'processing'
                 AND updated_at < now() - interval '5 minutes'
-            )
+            ))
             ORDER BY scheduled_at, created_at
             FOR UPDATE SKIP LOCKED
             LIMIT 1

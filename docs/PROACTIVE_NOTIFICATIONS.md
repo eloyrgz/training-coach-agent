@@ -150,14 +150,14 @@ existing database values.
 ## Event Lifecycle
 
 1. The receiver validates the configured webhook secret with a constant-time comparison.
-2. It ignores events for other athletes, unsupported event types, and malformed activity IDs.
+2. It ignores events for other athletes, unsupported event types, malformed activity IDs, and activities already marked deleted locally. IDs not yet synced can still be queued.
 3. It inserts eligible activity IDs using `ON CONFLICT DO NOTHING` and commits before returning 200. A repeated ID is acknowledged as a duplicate.
-4. The worker claims rows with `FOR UPDATE SKIP LOCKED`, preventing concurrent claims. Rows left in `processing` for five minutes can be reclaimed after a crash.
+4. The worker claims rows with `FOR UPDATE SKIP LOCKED`, preventing concurrent claims. It skips locally deleted activities. Rows left in `processing` for five minutes can be reclaimed after a crash only if fewer than eight claims have been made.
 5. The worker reads activity metrics, sends a deterministic Telegram summary, and stores the message ID. It does not call an LLM for the automatic summary.
 6. Workouts shorter than five minutes are marked done without a notification.
 7. Delivery uses at-least-once semantics: if Telegram accepts a message but the database completion write fails, a retry can send a duplicate.
 
-Failures retry with exponential delay capped at one hour, up to eight claims. After the final attempt the event is `failed` and needs operator review; inspect `last_error` before manually requeueing.
+Failures retry with exponential delay capped at one hour, up to eight claims. A reported failure on the final attempt is `failed`; a crash during that attempt leaves it `processing`. Both need operator review rather than automatic reclaim; inspect `last_error` before manually requeueing.
 
 ## Telegram Feedback
 

@@ -112,8 +112,12 @@ class FakeCursor:
         return None
 
     def execute(self, query, params):
+        if "SELECT EXISTS" in query:
+            self.result = (self.ledger.activities.get(params[0], {}).get("is_deleted", False),)
+            return
         assert "ON CONFLICT (activity_id) DO NOTHING" in query
-        self.result = (params[0],) if self.ledger.enqueue(params[0]) else None
+        deleted = self.ledger.activities.get(params[0], {}).get("is_deleted", False)
+        self.result = (params[0],) if not deleted and self.ledger.enqueue(params[0]) else None
 
     def fetchone(self):
         return self.result
@@ -185,6 +189,29 @@ def test_webhook_deduplicates_synthetic_events_before_delivery(
     assert (first.queued, first.duplicates, first.ignored) == (1, 1, 2)
     assert (duplicate.queued, duplicate.duplicates, duplicate.ignored) == (0, 2, 2)
     assert list(ledger.events) == ["synthetic-activity-001"]
+
+
+def test_webhook_counts_deleted_activity_as_ignored(webhook, monkeypatch):
+    ledger = FakeLedger()
+    ledger.activities["deleted"] = {"is_deleted": True}
+    _install_test_database(webhook, monkeypatch, ledger)
+    monkeypatch.setattr(webhook, "INTERVALS_WEBHOOK_SECRET", "synthetic-secret")
+    monkeypatch.setenv("INTERVALS_WEBHOOK_ATHLETE_ID", "synthetic-athlete")
+    payload = webhook.IntervalsWebhookPayload(
+        secret="synthetic-secret",
+        events=[
+            {
+                "athlete_id": "synthetic-athlete",
+                "type": "ACTIVITY_ANALYZED",
+                "activity": {"id": activity_id},
+            }
+            for activity_id in ("deleted", "new", "new")
+        ],
+    )
+
+    response = webhook.receive_activity_webhook(payload)
+    assert (response.queued, response.duplicates, response.ignored) == (1, 1, 1)
+    assert list(ledger.events) == ["new"]
 
 
 def test_synthetic_webhook_event_is_delivered_once_to_fake_channels(
