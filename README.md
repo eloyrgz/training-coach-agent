@@ -682,6 +682,14 @@ coverage of sync updates, manual correction, preserved notes, missing values and
 
 Proactive notification architecture, OAuth setup, deployment, event lifecycle, feedback behavior, and troubleshooting are documented in [docs/PROACTIVE_NOTIFICATIONS.md](docs/PROACTIVE_NOTIFICATIONS.md). Apply `sql/proactive_notifications.sql` before using notifications on a new database.
 
+Notification integration validation is opt-in and isolated: `TRAINING_COACH_NOTIFICATION_TEST_MODE=1`
+enables the in-memory/fake-provider harness. PostgreSQL tests additionally require
+`TRAINING_COACH_NOTIFICATION_TEST_CONFIRMED=1` and `TRAINING_COACH_NOTIFICATION_TEST_DSN`
+pointing to a disposable loopback database named `training_coach_notification_test`.
+These controls default off; do not put them in `.env` or deployed service configuration.
+Live database/provider/service URLs are rejected. See the
+[isolated validation instructions](docs/PROACTIVE_NOTIFICATIONS.md#opt-in-isolated-integration-harness).
+
 ### CLI injury-risk assessment
 
 ```bash
