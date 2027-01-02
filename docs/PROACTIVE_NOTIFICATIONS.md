@@ -173,16 +173,83 @@ Every 15 minutes, the API worker syncs the latest two days from Intervals.icu an
 
 ## Validation
 
-Focused tests:
+Run the existing synthetic delivery and SQL lifecycle checks without any service:
 
 ```bash
-training-coach-agent/.venv/bin/python -m pytest \
-  tests/test_intervals_webhook.py \
-  tests/test_training_coach_primitives.py \
-  tests/test_telegram.py -q
+python -m pytest -q test_activity_notification_delivery.py test_notification_lifecycle.py
 ```
 
-The receiver smoke test can send an empty event list to verify the secret and public route without queueing an activity. Never use a real activity payload for a smoke test unless a Telegram notification is intended.
+### Opt-in isolated integration harness
+
+The test-only `notification_test_harness.py` is not imported by the application.
+It invokes the existing webhook app through an in-process ASGI client and the
+existing worker against an owned ledger. Telegram is a fake bot; Resend uses an
+HTTP mock transport, including the real sender's idempotency header. No listener
+or test endpoint is added. Python socket connections, DNS and UDP sends are
+blocked; psycopg2 connections inside the harness are restricted to its supplied
+webhook ledger. Dotenv loading is disabled and provider settings are temporarily
+replaced with synthetic values, then restored on exit.
+
+Controls default **off** and belong only in the test command's environment,
+never in `.env`, a deployed service or production configuration:
+
+| Variable | Required value / purpose |
+|---|---|
+| `TRAINING_COACH_NOTIFICATION_TEST_MODE` | `1` explicitly enables isolated integration tests |
+| `TRAINING_COACH_NOTIFICATION_TEST_DSN` | Optional disposable PostgreSQL DSN; without it only in-memory SQLite integration cases run |
+| `TRAINING_COACH_NOTIFICATION_TEST_CONFIRMED` | `1` confirms that the supplied PostgreSQL database is disposable |
+
+Live database, provider and service URL settings are rejected before test I/O.
+Run in a clean environment without inherited Supabase/Intervals/Telegram/Resend/
+coach connection URLs. Only `.invalid` fake provider/service hosts are permitted.
+The PostgreSQL DSN must use `127.0.0.1`, `::1` or `localhost` (pinned to loopback)
+and the exact database name `training_coach_notification_test`; service aliases,
+connection options and non-loopback host addresses are rejected. A local
+production database is **not** acceptable even if renamed to meet these checks.
+
+In-memory validation:
+
+```bash
+TRAINING_COACH_NOTIFICATION_TEST_MODE=1 \
+python -m pytest -q test_notification_integration.py
+```
+
+For PostgreSQL locking, concurrency, real commit/rollback, crash/restart and
+cleanup checks, provision a new disposable local database/container first and
+supply its DSN only to the test command:
+
+```bash
+TRAINING_COACH_NOTIFICATION_TEST_MODE=1 \
+TRAINING_COACH_NOTIFICATION_TEST_CONFIRMED=1 \
+TRAINING_COACH_NOTIFICATION_TEST_DSN='host=127.0.0.1 port=<isolated-port> dbname=training_coach_notification_test user=<test-user> password=<test-password>' \
+python -m pytest -q test_notification_postgres.py test_notification_integration.py
+```
+
+Each PostgreSQL fixture creates a random private schema without `public` in its
+search path, applies the existing notification migration there, and drops only
+that owned schema in `finally`. Cleanup is checked after normal and interrupted
+runs, including pending-input rows and connection closure. Stop and remove only
+the disposable container you created after validation. SQLite uses an in-memory
+database and a narrow SQL adapter; it is not evidence for PostgreSQL locking.
+
+Coverage includes authenticated webhook ingestion and rollback, duplicate replay,
+concurrent inserts and claims, persisted queued/processing/done/awaiting-feedback/
+failed states, measured retry delays from 60 to 3600 seconds, eight-attempt
+exhaustion, abandoned-connection recovery, deleted activity suppression,
+startup discovery and one event per poll, and environment/network restoration.
+Exhausted stale `processing` events remain for operator review, not automatic
+requeue. Startup still discovers immediately and continues processing one event
+on **every** poll; this is not a total backlog cap or a production reconciliation
+policy.
+
+The persistence-failure test deliberately demonstrates duplicate fake Telegram
+sends after successful delivery followed by a failed completion write. Stable
+Resend idempotency keys are verified, but real provider replay protection is not.
+These tests do not establish public webhook routing, real email/Telegram receipt,
+deployed source parity, or safe reconciliation of a live backlog. Those require
+separate deployment/integration authorization and approved provider recipients;
+never send synthetic events to production or restart deployed services to run
+this harness.
 
 ## Troubleshooting
 

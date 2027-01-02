@@ -23,6 +23,7 @@ class SQLiteCursor:
         query = query.replace("m.activity_date::text", "m.activity_date")
         query = query.replace("CURRENT_DATE - ?", "date('now', '-' || ? || ' days')")
         query = query.replace("now() - interval '5 minutes'", "datetime('now', '-5 minutes')")
+        query = query.replace("now() - interval '5 days'", "datetime('now', '-5 days')")
         query = query.replace("now() + (? * interval '1 second')", "datetime('now', '+' || ? || ' seconds')")
         query = query.replace("now()", "datetime('now')")
         query = query.replace("FOR UPDATE SKIP LOCKED", "")
@@ -39,10 +40,14 @@ class SQLiteCursor:
     def rowcount(self):
         return self.cursor.rowcount
 
+    @property
+    def description(self):
+        return self.cursor.description
+
 
 @pytest.fixture
 def ledger():
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript("""
         CREATE TABLE training_metrics (
@@ -65,7 +70,7 @@ def ledger():
             activity_id TEXT PRIMARY KEY, status TEXT DEFAULT 'queued',
             attempts INTEGER DEFAULT 0, scheduled_at TEXT DEFAULT CURRENT_TIMESTAMP,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            last_error TEXT
+            last_error TEXT, summary TEXT, tg_chat_id INTEGER, tg_message_id INTEGER
         );
     """)
     memory = SupabaseAgentMemory.__new__(SupabaseAgentMemory)
