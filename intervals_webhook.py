@@ -47,7 +47,7 @@ class IntervalsWebhookResponse(BaseModel):
     ignored: int
 
 
-def _enqueue_activity_ids(activity_ids: Sequence[str]) -> tuple[int, int]:
+def _enqueue_activity_ids(activity_ids: Sequence[str]) -> tuple[int, int, int]:
     database_uri = os.getenv("SUPABASE_POOLER_DB_URI") or os.getenv("SUPABASE_DB_URI")
     if not database_uri:
         raise RuntimeError("Supabase database URI is not configured")
@@ -55,24 +55,39 @@ def _enqueue_activity_ids(activity_ids: Sequence[str]) -> tuple[int, int]:
     connection = psycopg2.connect(database_uri, connect_timeout=10)
     queued = 0
     duplicates = 0
+    ignored = 0
     try:
         with connection.cursor() as cursor:
             for activity_id in activity_ids:
                 cursor.execute(
                     """
                     INSERT INTO activity_events (activity_id)
-                    VALUES (%s)
+                    SELECT %s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM training_metrics
+                        WHERE activity_id = %s AND is_deleted = true
+                    )
                     ON CONFLICT (activity_id) DO NOTHING
                     RETURNING activity_id;
                     """,
-                    (activity_id,),
+                    (activity_id, activity_id),
                 )
                 if cursor.fetchone():
                     queued += 1
                 else:
-                    duplicates += 1
+                    cursor.execute(
+                        """SELECT EXISTS (
+                            SELECT 1 FROM training_metrics
+                            WHERE activity_id = %s AND is_deleted = true
+                        );""",
+                        (activity_id,),
+                    )
+                    if cursor.fetchone()[0]:
+                        ignored += 1
+                    else:
+                        duplicates += 1
         connection.commit()
-        return queued, duplicates
+        return queued, duplicates, ignored
     except Exception:
         connection.rollback()
         raise
@@ -250,7 +265,10 @@ def receive_activity_webhook(payload: IntervalsWebhookPayload):
     )
 
     try:
-        queued, duplicates = _enqueue_activity_ids(activity_ids) if activity_ids else (0, 0)
+        queued, duplicates, deleted = (
+            _enqueue_activity_ids(activity_ids) if activity_ids else (0, 0, 0)
+        )
+        ignored += deleted
     except Exception:
         logger.exception("Could not persist Intervals.icu webhook events")
         raise HTTPException(status_code=503, detail="Could not persist activity events")
